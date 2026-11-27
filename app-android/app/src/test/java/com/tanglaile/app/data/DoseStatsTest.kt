@@ -129,6 +129,18 @@ class DoseStatsTest {
     }
 
     @Test
+    fun adherenceBandsFollowPercent() {
+        fun s(due: Int, taken: Int) = PeriodStats(due, onTime = taken, late = 0, missed = due - taken, from = null, to = null)
+        assertEquals(100, adherencePercent(s(10, 10)))
+        assertEquals(94, adherencePercent(s(17, 16))) // 94.1 向下取整
+        assertEquals(AdherenceBand.Good, adherenceBand(s(20, 19)))   // 95%
+        assertEquals(AdherenceBand.Watch, adherenceBand(s(20, 18)))  // 90%
+        assertEquals(AdherenceBand.Warn, adherenceBand(s(20, 15)))   // 75%
+        assertEquals(AdherenceBand.Danger, adherenceBand(s(20, 14))) // 70%
+        assertEquals(AdherenceBand.None, adherenceBand(s(0, 0)))
+    }
+
+    @Test
     fun planChangeIsNotRetroactive() {
         val regimens = listOf(
             Regimen("2026-11-01", "替拉依", 3, "480"),

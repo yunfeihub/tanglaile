@@ -109,8 +109,11 @@ import com.tanglaile.app.data.AppDb
 import com.tanglaile.app.data.AppLock
 import com.tanglaile.app.data.Backup
 import com.tanglaile.app.data.CheckupMeta
+import com.tanglaile.app.data.AdherenceBand
 import com.tanglaile.app.data.DStatus
 import com.tanglaile.app.data.DayState
+import com.tanglaile.app.data.adherenceBand
+import com.tanglaile.app.data.adherencePercent
 import com.tanglaile.app.data.DoseDao
 import com.tanglaile.app.data.DoseReason
 import com.tanglaile.app.data.DoseRecord
@@ -166,6 +169,12 @@ internal val Sugar = Color(0xFFAD5A22)
 internal val SugarDeep = Color(0xFF8F4A1F)
 internal val Green = Color(0xFF5E7A57)
 internal val Miss = Color(0xFFA6473B)
+// 「看分析」卡底：按依从率分档的深色底，文字一律奶白，保证对比度
+internal val AdhGood = Color(0xFF3C5A3D)
+internal val AdhWatch = Color(0xFF6B5A2E)
+internal val AdhWarn = Color(0xFF8A5424)
+internal val AdhDanger = Color(0xFF8E3B31)
+internal val AdhNone = Color(0xFF3E3E38)
 internal val TodayFill = Color(0xFFE7EEE3)
 
 // 计划服药时间的回退值存在 Meta.planMinute：方案的每剂时间才是页面文案、提醒调度、按时窗口的出处
@@ -585,6 +594,15 @@ private fun TodayPage(
             toast = null
         }
     }
+    // 「还没到点」的拦截提示显示在日历下方的留白正中；普通反馈仍走底部轻提示
+    var hint by remember { mutableStateOf<String?>(null) }
+    var hintTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(hintTick) {
+        if (hint != null) {
+            delay(3500)
+            hint = null
+        }
+    }
     val isCurrent = shown == curMonth
     val density = LocalDensity.current
     var drag by remember { mutableStateOf(0f) }
@@ -676,7 +694,8 @@ private fun TodayPage(
 
     // 早于计划 2 小时以上不许记：没有真实发生的事，别替用户编
     fun blockedHint(t: Int) {
-        toast = "离 ${slotLabel(t)} 还早，先别记；漏了去记录页补记。"
+        hint = "离 ${slotTimeText(t)} 还早 · 漏了去记录页补记"
+        hintTick++
     }
 
     val days = shown.lengthOfMonth()
@@ -690,6 +709,9 @@ private fun TodayPage(
         stats.missed == 0 -> ""
         else -> "${stats.missed} 剂漏服"
     }
+    // 分析卡底色只由依从率分档决定（阈值与文案的唯一出处 DoseStats）
+    val band = adherenceBand(stats)
+    val adhPct = adherencePercent(stats)
 
     // 轻提示浮在页面底部：推断替用户做了决定，就要说清记了哪一剂
     Box(Modifier.fillMaxSize()) {
@@ -780,26 +802,31 @@ private fun TodayPage(
                 }
             }
 
-            // 日历卡占满标题以下的全部高度：格子随屏幕变高，空格不再浮在页面中间
-            Box(
+            // 日历卡往上收，下面留一块空白：「还没到点」的拦截提示显示在留白正中
+            Column(
                 Modifier
                     .weight(1f)
-                    .pointerInput(canPrev, canNext) {
-                        val threshold = with(density) { 60.dp.toPx() }
-                        detectHorizontalDragGestures(
-                            onDragEnd = {
-                                if (drag > threshold && canPrev) onPrev()
-                                else if (drag < -threshold && canNext) onNext()
-                                drag = 0f
-                            },
-                            onDragCancel = { drag = 0f }
-                        ) { change, amount ->
-                            change.consume()
-                            drag += amount
-                        }
-                    }
-                    .padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 10.dp)
+                    .padding(start = 18.dp, end = 18.dp, top = 8.dp)
             ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .pointerInput(canPrev, canNext) {
+                            val threshold = with(density) { 60.dp.toPx() }
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    if (drag > threshold && canPrev) onPrev()
+                                    else if (drag < -threshold && canNext) onNext()
+                                    drag = 0f
+                                },
+                                onDragCancel = { drag = 0f }
+                            ) { change, amount ->
+                                change.consume()
+                                drag += amount
+                            }
+                        }
+                ) {
                 Column(
                     Modifier
                         .fillMaxSize()
@@ -892,6 +919,21 @@ private fun TodayPage(
                         Text("延迟", fontSize = 11.sp, color = Mid)
                     }
                 }
+                }
+
+                Box(Modifier.fillMaxWidth().height(78.dp), contentAlignment = Alignment.Center) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = hint != null,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(160))
+                    ) {
+                        Text(
+                            hint.orEmpty(),
+                            fontSize = 13.sp, color = Mid,
+                            textAlign = TextAlign.Center, lineHeight = 19.sp
+                        )
+                    }
+                }
             }
         }
 
@@ -926,7 +968,15 @@ private fun TodayPage(
                 .padding(horizontal = 18.dp)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(Ink)
+                .background(
+                    when (band) {
+                        AdherenceBand.Good -> AdhGood
+                        AdherenceBand.Watch -> AdhWatch
+                        AdherenceBand.Warn -> AdhWarn
+                        AdherenceBand.Danger -> AdhDanger
+                        AdherenceBand.None -> AdhNone
+                    }
+                )
                 .clickable { onOpenAnalysis() }
                 .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
@@ -934,7 +984,7 @@ private fun TodayPage(
                 Column {
                     Text(
                         if (isCurrent) "这个月" else "${MONTH_NAMES[shown.monthValue - 1]}",
-                        fontSize = 11.sp, color = Color(0x99F4F5F0)
+                        fontSize = 11.sp, color = Color(0xB3F4F5F0)
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
@@ -947,7 +997,13 @@ private fun TodayPage(
                         fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0)
                     )
                 }
-                Text("看分析", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD08A5A))
+                Column(horizontalAlignment = Alignment.End) {
+                    if (band != AdherenceBand.None) {
+                        Text("依从 $adhPct%", fontSize = 11.sp, color = Color(0xCCF4F5F0))
+                        Spacer(Modifier.height(3.dp))
+                    }
+                    Text("看分析", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0))
+                }
             }
         }
         Spacer(Modifier.height(10.dp))

@@ -69,6 +69,22 @@ data class PeriodStats(
     val taken: Int get() = onTime + late
 }
 
+// 依从率与卡底分档的唯一出处：按时 + 晚都算吃到；没有应服的日子不表态（None）
+enum class AdherenceBand { Good, Watch, Warn, Danger, None }
+
+fun adherencePercent(stats: PeriodStats): Int =
+    if (stats.due == 0) 0 else stats.taken * 100 / stats.due
+
+fun adherenceBand(stats: PeriodStats): AdherenceBand = when {
+    stats.due == 0 -> AdherenceBand.None
+    else -> when (adherencePercent(stats)) {
+        in 95..100 -> AdherenceBand.Good
+        in 90..94 -> AdherenceBand.Watch
+        in 75..89 -> AdherenceBand.Warn
+        else -> AdherenceBand.Danger
+    }
+}
+
 // 月卡 monthStats 与正式报告共用这一处计数，避免各算一套（共识 13）
 fun countPeriod(
     recMap: Map<LocalDate, List<DoseRecord>>,
