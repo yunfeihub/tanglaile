@@ -3,9 +3,21 @@ package com.tanglaile.app
 import android.util.Log
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,9 +50,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -49,6 +68,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.tanglaile.app.data.AppLock
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal fun biometricAvailable(context: android.content.Context): Boolean =
     BiometricManager.from(context)
@@ -102,12 +122,20 @@ private fun promptBiometric(
 internal fun LockScreen(onUnlocked: () -> Unit) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var waitLeft by remember { mutableStateOf(AppLock.waitLeftMillis(context)) }
     var showForgot by remember { mutableStateOf(false) }
     var bioMsg by remember { mutableStateOf<String?>(null) }
+    var success by remember { mutableStateOf(false) }
     val bioOn = remember { AppLock.biometric(context) }
+
+    // 输错的阻尼抖动：幅度逐次收小
+    val shake = remember { Animatable(0f) }
+    // 解开的盖章：进度驱动缩放、旋转与透明
+    val stamp = remember { Animatable(0f) }
 
     // 输错次数带来的等待：每半秒刷新一次倒计时（进入等待时重新起一个循环）
     LaunchedEffect(waitLeft > 0) {
@@ -117,7 +145,17 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
         }
     }
 
+    // 章落定、停一拍再进今天页，别让解锁像瞬移
+    LaunchedEffect(success) {
+        if (success) {
+            stamp.animateTo(1f, tween(200, easing = FastOutSlowInEasing))
+            delay(320)
+            onUnlocked()
+        }
+    }
+
     fun tryBio() {
+        if (success) return
         if (waitLeft > 0L) return
         val act = activity ?: return
         if (!biometricAvailable(context)) {
@@ -125,7 +163,15 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
             return
         }
         bioMsg = null
-        promptBiometric(act, onOk = { onUnlocked() }, onError = { bioMsg = it })
+        promptBiometric(
+            act,
+            onOk = {
+                error = null
+                bioMsg = null
+                success = true
+            },
+            onError = { bioMsg = it }
+        )
     }
 
     // 进来自动弹一次；刚从系统锁屏放出来时传感器可能还忙，稍等一下再弹，失败也只用密码兜底
@@ -137,13 +183,33 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
     }
 
     fun submit() {
+        if (success) return
         if (AppLock.verify(context, pin)) {
-            onUnlocked()
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            // 章落下来的时候，上一轮的「不对」必须退场，否则自相矛盾
+            error = null
+            bioMsg = null
+            success = true
         } else {
             AppLock.noteFail(context)
-            pin = ""
             waitLeft = AppLock.waitLeftMillis(context)
             error = if (waitLeft > 0) "试错太多次，等一会儿再试。" else "不对，再想一下。"
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            scope.launch {
+                // 先带着满格的圆点抖完，再清空——别对着空点抖
+                shake.animateTo(
+                    0f,
+                    keyframes {
+                        durationMillis = 420
+                        -10f at 60
+                        8f at 130
+                        -5f at 200
+                        3f at 270
+                        -1f at 340
+                    }
+                )
+                pin = ""
+            }
         }
     }
 
@@ -159,30 +225,63 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
             fontSize = 13.sp, color = Mid
         )
         Spacer(Modifier.height(28.dp))
-        PinDots(pin.length)
-        Spacer(Modifier.height(14.dp))
+        // 圆点和章占同一格：解开时点隐、章落下，版面不跳
+        Box(Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+            PinDots(
+                filled = pin.length,
+                modifier = Modifier.graphicsLayer {
+                    translationX = shake.value
+                    // 盖章时点退得比章快，不在章里留一排灰点
+                    alpha = if (success) (1f - stamp.value * 1.6f).coerceAtLeast(0f) else 1f
+                }
+            )
+            if (success) StampMark(stamp.value, Modifier.size(56.dp))
+        }
+        Spacer(Modifier.height(18.dp))
+        val message = when {
+            waitLeft > 0 -> "再过 ${(waitLeft + 999) / 1000} 秒可以再试"
+            else -> error ?: bioMsg ?: " "
+        }
+        val msgIn by animateFloatAsState(
+            if (message == " ") 0f else 1f, tween(160), label = "message"
+        )
         Text(
-            when {
-                waitLeft > 0 -> "再过 ${(waitLeft + 999) / 1000} 秒可以再试"
-                else -> error ?: bioMsg ?: " "
+            message,
+            modifier = Modifier.graphicsLayer {
+                alpha = msgIn
+                translationY = (1f - msgIn) * 4f
             },
             fontSize = 12.5.sp, fontWeight = FontWeight.Bold,
             color = if (waitLeft > 0 || error != null) Miss else Mid
         )
         Spacer(Modifier.height(24.dp))
+        val keyAlpha by animateFloatAsState(
+            when {
+                success -> 0.35f
+                waitLeft > 0L -> 0.45f
+                else -> 1f
+            },
+            tween(200), label = "keys"
+        )
         PinPad(
             enabled = waitLeft == 0L,
             onDigit = { d ->
                 bioMsg = null
-                if (pin.length < 4) {
+                if (!success && pin.length < 4) {
                     pin += d
                     if (pin.length == 4) submit()
                 }
             },
-            onBack = { if (pin.isNotEmpty()) pin = pin.dropLast(1) },
+            onBack = { if (!success && pin.isNotEmpty()) pin = pin.dropLast(1) },
             // 开关开着就一直给指纹键：能不能用交给弹层的错误提示去说
-            center = if (bioOn) ({ FingerprintGlyph(enabled = waitLeft == 0L) }) else null,
-            onCenter = if (bioOn) ({ tryBio() }) else null
+            center = if (bioOn) ({
+                FingerprintGlyph(
+                    enabled = waitLeft == 0L,
+                    breathing = !success && waitLeft == 0L
+                )
+            }) else null,
+            onCenter = if (bioOn) ({ tryBio() }) else null,
+            modifier = Modifier.graphicsLayer { alpha = keyAlpha }
         )
         Spacer(Modifier.weight(1f))
         Text(
@@ -218,16 +317,61 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
 }
 
 @Composable
-private fun PinDots(filled: Int) {
-    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        repeat(4) { i ->
-            Box(
-                Modifier
-                    .size(14.dp)
-                    .clip(CircleShape)
-                    .background(if (i < filled) Ink else Color(0x1F1D1D1A))
-            )
+private fun PinDots(filled: Int, modifier: Modifier = Modifier) {
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        repeat(4) { i -> PinDot(on = i < filled) }
+    }
+}
+
+// 圆点：填色淡入，尺寸先缩再弹回——按下去的那下要有手感
+@Composable
+private fun PinDot(on: Boolean) {
+    val fill by animateFloatAsState(if (on) 1f else 0f, tween(110), label = "dotFill")
+    val pop = remember { Animatable(1f) }
+    LaunchedEffect(on) {
+        if (on) {
+            pop.snapTo(0.5f)
+            pop.animateTo(1f, spring(dampingRatio = 0.38f, stiffness = 950f))
+        } else {
+            pop.animateTo(1f, tween(120))
         }
+    }
+    Box(
+        Modifier
+            .size(14.dp)
+            .graphicsLayer { scaleX = pop.value; scaleY = pop.value }
+            .clip(CircleShape)
+            .background(lerp(Color(0x1F1D1D1A), Ink, fill))
+    )
+}
+
+// 解开的章：先放大盖下来、带一点旋转落定，和图标、日历里的 ✓ 是同一枚
+@Composable
+private fun StampMark(progress: Float, modifier: Modifier = Modifier) {
+    Canvas(
+        modifier.graphicsLayer {
+            alpha = progress
+            // 只收不放：起手 1.45 倍刚好不压到上下两行字
+            val s = 1.45f - 0.45f * progress
+            scaleX = s
+            scaleY = s
+            rotationZ = -22f + 14f * progress
+        }
+    ) {
+        val stroke = 2.4.dp.toPx()
+        val r = size.minDimension / 2f - stroke
+        drawArc(
+            color = Green,
+            startAngle = 225f, sweepAngle = 335f, useCenter = false,
+            topLeft = Offset(center.x - r, center.y - r), size = Size(r * 2, r * 2),
+            style = Stroke(stroke, cap = StrokeCap.Round)
+        )
+        val check = Path().apply {
+            moveTo(size.width * 0.32f, size.height * 0.54f)
+            lineTo(size.width * 0.45f, size.height * 0.68f)
+            lineTo(size.width * 0.70f, size.height * 0.36f)
+        }
+        drawPath(check, Green, style = Stroke(2.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 
@@ -239,9 +383,10 @@ private fun PinPad(
     center: (@Composable () -> Unit)? = null,
     onCenter: (() -> Unit)? = null,
     keySize: Dp = 70.dp,
+    modifier: Modifier = Modifier,
 ) {
     val gap = if (keySize < 64.dp) 8.dp else 10.dp
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(gap)) {
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(gap)) {
         listOf("123", "456", "789").forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
                 row.forEach { c -> DigitKey(c, enabled, keySize) { onDigit(c) } }
@@ -273,22 +418,69 @@ private fun DigitKey(c: Char, enabled: Boolean, keySize: Dp, onClick: () -> Unit
 }
 
 @Composable
-private fun KeyBox(enabled: Boolean, keySize: Dp, onClick: () -> Unit, content: @Composable () -> Unit) {
+private fun KeyBox(
+    enabled: Boolean, keySize: Dp, onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val haptic = LocalHapticFeedback.current
+    // 按下微微压扁、松手弹回：挤压与伸展，比波纹更像「按到了」
+    val scale by animateFloatAsState(
+        if (pressed && enabled) 0.88f else 1f,
+        spring(dampingRatio = 0.42f, stiffness = 900f),
+        label = "keyPress"
+    )
     Box(
         Modifier
             .size(keySize)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(CircleShape)
             .background(Card)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                }
+            ),
         contentAlignment = Alignment.Center
     ) { content() }
 }
 
 @Composable
-private fun FingerprintGlyph(enabled: Boolean) {
+private fun FingerprintGlyph(enabled: Boolean, breathing: Boolean = false) {
     // 指纹键用豆绿：和图标的章、日历里的 ✓ 是同一件事——按下去等于盖个章
     val color = if (enabled) Green else Faint
-    Canvas(Modifier.size(27.dp)) {
+    // 等指纹时轻轻呼吸：告诉人「可以按了」，也给自动弹层一个前奏
+    val breathe = rememberInfiniteTransition(label = "fingerprint")
+    val breathAlpha by breathe.animateFloat(
+        initialValue = 0.72f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse
+        ),
+        label = "glyphAlpha"
+    )
+    val breathScale by breathe.animateFloat(
+        initialValue = 1f, targetValue = 1.05f,
+        animationSpec = infiniteRepeatable(
+            tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse
+        ),
+        label = "glyphScale"
+    )
+    Canvas(
+        Modifier
+            .size(27.dp)
+            .graphicsLayer {
+                if (breathing) {
+                    alpha = breathAlpha
+                    scaleX = breathScale
+                    scaleY = breathScale
+                }
+            }
+    ) {
         val c = Offset(size.width / 2f, size.height / 2f)
         val stroke = 2.0.dp.toPx()
         for (i in 0..2) {
