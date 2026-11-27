@@ -109,9 +109,10 @@ private fun promptBiometric(
     )
     prompt.authenticate(
         BiometricPrompt.PromptInfo.Builder()
-            .setTitle("确认是你")
-            .setSubtitle("记录只在你手里")
-            .setNegativeButtonText("用密码")
+            // 弹层只留指纹图形与「取消」：标题用空格隐去、不要副标题；
+            // 取消 = 关掉弹层回到背后的密码页（系统卡片加不了右上角的关闭键）
+            .setTitle(" ")
+            .setNegativeButtonText("取消")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
             .build()
     )
