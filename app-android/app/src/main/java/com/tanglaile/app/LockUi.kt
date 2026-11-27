@@ -1,16 +1,10 @@
 package com.tanglaile.app
 
-import android.util.Log
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -64,73 +58,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
 import com.tanglaile.app.data.AppLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-internal fun biometricAvailable(context: android.content.Context): Boolean =
-    BiometricManager.from(context)
-        .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
-        BiometricManager.BIOMETRIC_SUCCESS
-
-// 指纹弹层：成功回调 onOk；失败要说人话，不能黑了屏一样什么都不显示
-private fun promptBiometric(
-    activity: FragmentActivity,
-    onOk: () -> Unit,
-    onError: (String) -> Unit,
-) {
-    val executor = ContextCompat.getMainExecutor(activity)
-    val prompt = BiometricPrompt(
-        activity, executor,
-        object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = onOk()
-
-            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                Log.w("TangLaileLock", "biometric error $errorCode: $errString")
-                // 用户自己按了「用密码」或划掉弹层：静悄悄退回数字键盘
-                if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                    errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                    errorCode == BiometricPrompt.ERROR_CANCELED
-                ) return
-                onError(
-                    when (errorCode) {
-                        BiometricPrompt.ERROR_LOCKOUT,
-                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> "指纹试错太多次，先输密码。"
-                        BiometricPrompt.ERROR_HW_UNAVAILABLE,
-                        BiometricPrompt.ERROR_HW_NOT_PRESENT -> "指纹暂时用不了，用密码吧。"
-                        BiometricPrompt.ERROR_NO_BIOMETRICS -> "这台手机还没录指纹。"
-                        else -> "指纹没响应，用密码吧。"
-                    }
-                )
-            }
-        }
-    )
-    prompt.authenticate(
-        BiometricPrompt.PromptInfo.Builder()
-            .setTitle("确认是你")
-            .setSubtitle("记录只在你手里")
-            .setNegativeButtonText("用密码")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
-            .build()
-    )
-}
-
-// 锁屏：冷启动与离开超 1 分钟回来时整屏挡在最前面。指纹只在开来的时候自动弹一次，失败回退到密码。
+// 锁屏：冷启动与离开超 1 分钟回来时整屏挡在最前面，只认 4 位密码。
+// 不弹系统指纹层：它背后就是这块密码页，多一层只会挡住自己的键盘。
 @Composable
 internal fun LockScreen(onUnlocked: () -> Unit) {
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var waitLeft by remember { mutableStateOf(AppLock.waitLeftMillis(context)) }
     var showForgot by remember { mutableStateOf(false) }
-    var bioMsg by remember { mutableStateOf<String?>(null) }
     var success by remember { mutableStateOf(false) }
-    val bioOn = remember { AppLock.biometric(context) }
 
     // 输错的阻尼抖动：幅度逐次收小
     val shake = remember { Animatable(0f) }
@@ -154,41 +97,12 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
         }
     }
 
-    fun tryBio() {
-        if (success) return
-        if (waitLeft > 0L) return
-        val act = activity ?: return
-        if (!biometricAvailable(context)) {
-            bioMsg = "这台手机现在用不了指纹，用密码吧。"
-            return
-        }
-        bioMsg = null
-        promptBiometric(
-            act,
-            onOk = {
-                error = null
-                bioMsg = null
-                success = true
-            },
-            onError = { bioMsg = it }
-        )
-    }
-
-    // 进来自动弹一次；刚从系统锁屏放出来时传感器可能还忙，稍等一下再弹，失败也只用密码兜底
-    LaunchedEffect(Unit) {
-        if (bioOn) {
-            delay(500)
-            tryBio()
-        }
-    }
-
     fun submit() {
         if (success) return
         if (AppLock.verify(context, pin)) {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             // 章落下来的时候，上一轮的「不对」必须退场，否则自相矛盾
             error = null
-            bioMsg = null
             success = true
         } else {
             AppLock.noteFail(context)
@@ -220,10 +134,7 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
         Spacer(Modifier.weight(1f))
         Text("锁着你的记录", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Ink)
         Spacer(Modifier.height(6.dp))
-        Text(
-            if (bioOn) "按指纹，或输 4 位密码" else "输入 4 位数字密码",
-            fontSize = 13.sp, color = Mid
-        )
+        Text("输入 4 位数字密码", fontSize = 13.sp, color = Mid)
         Spacer(Modifier.height(28.dp))
         // 圆点和章占同一格：解开时点隐、章落下，版面不跳
         Box(Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
@@ -240,7 +151,7 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
         Spacer(Modifier.height(18.dp))
         val message = when {
             waitLeft > 0 -> "再过 ${(waitLeft + 999) / 1000} 秒可以再试"
-            else -> error ?: bioMsg ?: " "
+            else -> error ?: " "
         }
         val msgIn by animateFloatAsState(
             if (message == " ") 0f else 1f, tween(160), label = "message"
@@ -266,21 +177,12 @@ internal fun LockScreen(onUnlocked: () -> Unit) {
         PinPad(
             enabled = waitLeft == 0L,
             onDigit = { d ->
-                bioMsg = null
                 if (!success && pin.length < 4) {
                     pin += d
                     if (pin.length == 4) submit()
                 }
             },
             onBack = { if (!success && pin.isNotEmpty()) pin = pin.dropLast(1) },
-            // 开关开着就一直给指纹键：能不能用交给弹层的错误提示去说
-            center = if (bioOn) ({
-                FingerprintGlyph(
-                    enabled = waitLeft == 0L,
-                    breathing = !success && waitLeft == 0L
-                )
-            }) else null,
-            onCenter = if (bioOn) ({ tryBio() }) else null,
             modifier = Modifier.graphicsLayer { alpha = keyAlpha }
         )
         Spacer(Modifier.weight(1f))
@@ -380,8 +282,6 @@ private fun PinPad(
     enabled: Boolean,
     onDigit: (Char) -> Unit,
     onBack: () -> Unit,
-    center: (@Composable () -> Unit)? = null,
-    onCenter: (() -> Unit)? = null,
     keySize: Dp = 70.dp,
     modifier: Modifier = Modifier,
 ) {
@@ -393,11 +293,7 @@ private fun PinPad(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-            if (center != null && onCenter != null) {
-                KeyBox(enabled, keySize, onCenter) { center() }
-            } else {
-                Spacer(Modifier.size(keySize))
-            }
+            Spacer(Modifier.size(keySize))
             DigitKey('0', enabled, keySize) { onDigit('0') }
             KeyBox(enabled, keySize, onBack) {
                 Text("⌫", fontSize = if (keySize < 64.dp) 17.sp else 20.sp, color = if (enabled) Ink else Faint)
@@ -450,52 +346,7 @@ private fun KeyBox(
     ) { content() }
 }
 
-@Composable
-private fun FingerprintGlyph(enabled: Boolean, breathing: Boolean = false) {
-    // 指纹键用豆绿：和图标的章、日历里的 ✓ 是同一件事——按下去等于盖个章
-    val color = if (enabled) Green else Faint
-    // 等指纹时轻轻呼吸：告诉人「可以按了」，也给自动弹层一个前奏
-    val breathe = rememberInfiniteTransition(label = "fingerprint")
-    val breathAlpha by breathe.animateFloat(
-        initialValue = 0.72f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse
-        ),
-        label = "glyphAlpha"
-    )
-    val breathScale by breathe.animateFloat(
-        initialValue = 1f, targetValue = 1.05f,
-        animationSpec = infiniteRepeatable(
-            tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse
-        ),
-        label = "glyphScale"
-    )
-    Canvas(
-        Modifier
-            .size(27.dp)
-            .graphicsLayer {
-                if (breathing) {
-                    alpha = breathAlpha
-                    scaleX = breathScale
-                    scaleY = breathScale
-                }
-            }
-    ) {
-        val c = Offset(size.width / 2f, size.height / 2f)
-        val stroke = 2.0.dp.toPx()
-        for (i in 0..2) {
-            val r = size.minDimension * (0.22f + i * 0.16f)
-            drawArc(
-                color = color,
-                startAngle = -140f, sweepAngle = 280f, useCenter = false,
-                topLeft = Offset(c.x - r, c.y - r), size = Size(r * 2, r * 2),
-                style = Stroke(stroke, cap = StrokeCap.Round)
-            )
-        }
-    }
-}
-
-// 应用锁设置弹层：开 / 改 / 关 / 指纹。所有「关」与「指纹」动作都要先输现在的密码。
+// 应用锁设置弹层：开 / 改 / 关。所有「关」动作都要先输现在的密码。
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
@@ -505,8 +356,6 @@ internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
     var pin by remember { mutableStateOf("") }
     var first by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    var bio by remember { mutableStateOf(AppLock.biometric(context)) }
-    val bioOk = remember { biometricAvailable(context) }
 
     fun deliver(p: String) {
         when (stage) {
@@ -530,18 +379,6 @@ internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
                 if (AppLock.verify(context, p)) {
                     AppLock.disable(context)
                     onDone("应用锁已关闭")
-                } else {
-                    pin = ""
-                    error = "不对，再试一次。"
-                }
-            }
-            "bio" -> {
-                if (AppLock.verify(context, p)) {
-                    AppLock.setBiometric(context, !bio)
-                    bio = !bio
-                    pin = ""
-                    error = null
-                    stage = "menu"
                 } else {
                     pin = ""
                     error = "不对，再试一次。"
@@ -575,11 +412,6 @@ internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
                     )
                     Spacer(Modifier.height(16.dp))
                     MenuRow("修改密码", "4 位数字") { pin = ""; error = null; stage = "new1" }
-                    if (bioOk) {
-                        MenuRow("指纹解锁", if (bio) "开" else "关") {
-                            pin = ""; error = null; stage = "bio"
-                        }
-                    }
                     if (error != null) {
                         Spacer(Modifier.height(10.dp))
                         Text(error!!, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Miss)

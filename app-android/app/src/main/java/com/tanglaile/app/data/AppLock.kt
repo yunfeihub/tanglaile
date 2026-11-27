@@ -7,7 +7,7 @@ import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
-// 应用锁：4 位数字密码，只存加盐哈希（不存明文），指纹可选。
+// 应用锁：只有 4 位数字密码，只存加盐哈希（不存明文）；不接指纹。
 // 它是界面门禁，不是数据加密——数据本身仍由 Keystore 口令 + SQLCipher 保护，
 // 所以界面上不许写「密码错数据就解不开」这种话。
 object AppLock {
@@ -15,7 +15,6 @@ object AppLock {
     private const val K_ENABLED = "lock_enabled"
     private const val K_SALT = "lock_salt"
     private const val K_HASH = "lock_hash"
-    private const val K_BIO = "lock_biometric"
     private const val K_FAILS = "lock_fails"
     private const val K_UNTIL = "lock_until"
     private const val ITERATIONS = 120_000
@@ -25,13 +24,6 @@ object AppLock {
 
     fun enabled(context: Context): Boolean =
         prefs(context).getBoolean(K_ENABLED, false)
-
-    fun biometric(context: Context): Boolean =
-        enabled(context) && prefs(context).getBoolean(K_BIO, false)
-
-    fun setBiometric(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean(K_BIO, on).apply()
-    }
 
     fun setPin(context: Context, pin: String) {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
@@ -47,7 +39,6 @@ object AppLock {
     fun disable(context: Context) {
         prefs(context).edit()
             .putBoolean(K_ENABLED, false)
-            .putBoolean(K_BIO, false)
             .remove(K_SALT)
             .remove(K_HASH)
             .putInt(K_FAILS, 0)
