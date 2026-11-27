@@ -21,7 +21,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 @Database(
     entities = [DoseRecord::class, Regimen::class, CheckupRecord::class, CheckupValue::class],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDb : RoomDatabase() {
@@ -90,11 +90,20 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        // v5：方案加预设键、成分、每剂片数；旧行留空，读取时按名字精确回填或当自定义
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `regimens` ADD COLUMN `presetKey` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `regimens` ADD COLUMN `components` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `regimens` ADD COLUMN `slotPills` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         private fun build(context: Context): AppDb {
             System.loadLibrary("sqlcipher")
             return Room.databaseBuilder(context, AppDb::class.java, "tanglaile.db")
                 .openHelperFactory(SupportOpenHelperFactory(DbKey.get(context)))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
         }
     }

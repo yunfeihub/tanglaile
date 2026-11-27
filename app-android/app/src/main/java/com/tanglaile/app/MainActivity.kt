@@ -60,6 +60,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -112,12 +113,21 @@ import com.tanglaile.app.data.DayState
 import com.tanglaile.app.data.DoseDao
 import com.tanglaile.app.data.DoseReason
 import com.tanglaile.app.data.DoseRecord
+import com.tanglaile.app.data.MED_COMPONENTS
 import com.tanglaile.app.data.Meta
+import com.tanglaile.app.data.PRESET_CUSTOM
+import com.tanglaile.app.data.PRESET_TLY
 import com.tanglaile.app.data.PeriodStats
 import com.tanglaile.app.data.Plan
+import com.tanglaile.app.data.REGIMEN_PRESETS
 import com.tanglaile.app.data.Regimen
 import com.tanglaile.app.data.RegimenDao
+import com.tanglaile.app.data.RegimenPreset
 import com.tanglaile.app.data.Streak
+import com.tanglaile.app.data.componentsText
+import com.tanglaile.app.data.effectiveFromFor
+import com.tanglaile.app.data.presetFor
+import com.tanglaile.app.data.toPlan
 import com.tanglaile.app.data.checkedIn
 import com.tanglaile.app.data.countPeriod
 import com.tanglaile.app.data.dayStateFor
@@ -157,7 +167,7 @@ internal val Green = Color(0xFF5E7A57)
 internal val Miss = Color(0xFFA6473B)
 internal val TodayFill = Color(0xFFE7EEE3)
 
-// 计划服药时间存在 Meta.planMinute：页面文案、提醒调度、按时窗口都从那里取值
+// 计划服药时间的回退值存在 Meta.planMinute：方案的每剂时间才是页面文案、提醒调度、按时窗口的出处
 private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 private val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd")
 
@@ -413,13 +423,17 @@ fun App() {
     val fallbackMinute = remember { Meta.planMinute(context) }
     // 方案历史：药名 / 片数 / 每日几次 / 每剂时间；为空时先落一条默认方案
     val regimens by remember { regimenDao.observeAll() }.collectAsState(initial = emptyList())
+    // 首次启动先落一条默认方案（替拉依）；之后一切以库里的方案历史为准
     LaunchedEffect(Unit) {
         if (regimenDao.all().isEmpty()) {
+            val p = presetFor(PRESET_TLY)
             regimenDao.upsert(
                 Regimen(
-                    effectiveFrom = Meta.startDate(context).toString(),
-                    drugName = "替拉依", pills = 3,
-                    slotTimes = Meta.planMinute(context).toString()
+                    Meta.startDate(context).toString(), p?.name ?: "替拉依",
+                    p?.pills?.firstOrNull() ?: 3, Meta.planMinute(context).toString(),
+                    presetKey = PRESET_TLY,
+                    components = p?.components?.joinToString(",") ?: "TDF,3TC,EFV",
+                    slotPills = p?.pills?.joinToString(",") ?: "3"
                 )
             )
         }
@@ -622,7 +636,7 @@ private fun TodayPage(
                     Text(
                         when {
                             single && takenToday -> "今天这剂，已经吃了。"
-                            single -> "今天 ${plan.label(0)}，${plan.name} ${plan.pills} 片"
+                            single -> "今天 ${plan.label(0)}，${plan.name} ${plan.pillText(0)}"
                             takenToday -> "今天 ${plan.doses} 剂，都吃了。"
                             else -> "今天 ${plan.doses} 剂，${plan.name}"
                         },
@@ -665,6 +679,7 @@ private fun TodayPage(
                         DoseRow(
                             label = slotPart(plan.times[slot]),
                             timeText = plan.timeText(slot),
+                            pillText = plan.pillText(slot),
                             rec = rec,
                             onClick = {
                                 if (rec?.status == "TAKEN" || rec?.status == "LATE") undoSlot = slot
@@ -847,7 +862,7 @@ private fun TodayPage(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "${plan.name} ${plan.pills} 片${if (at != null) "，${at.format(TIME_FMT)} 点的章" else ""}。撤销后这一剂回到未服。",
+                    "${plan.name} ${plan.pillText(slot)}${if (at != null) "，${at.format(TIME_FMT)} 点的章" else ""}。撤销后这一剂回到未服。",
                     fontSize = 13.sp, color = Mid
                 )
                 Spacer(Modifier.height(20.dp))
@@ -902,6 +917,7 @@ private fun TodayPage(
                     DoseRow(
                         label = slotPart(plan.times[slot]),
                         timeText = plan.timeText(slot),
+                        pillText = plan.pillText(slot),
                         rec = rec,
                         onClick = {
                             showDoses = false
@@ -921,6 +937,7 @@ private fun TodayPage(
 private fun DoseRow(
     label: String,
     timeText: String,
+    pillText: String,
     rec: DoseRecord?,
     onClick: () -> Unit,
 ) {
@@ -937,7 +954,7 @@ private fun DoseRow(
         Column(Modifier.weight(1f)) {
             Text(label, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
             Spacer(Modifier.height(1.dp))
-            Text("计划 $timeText", fontSize = 11.5.sp, color = Mid)
+            Text("计划 $timeText · $pillText", fontSize = 11.5.sp, color = Mid)
         }
         when {
             taken -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2219,20 +2236,25 @@ private fun MinePage(
     if (showRegimen) {
         RegimenSheet(
             initial = plan,
-            onSave = { name, pills, times ->
+            onSave = { key, name, comps, newPills, newTimes ->
                 scope.launch {
+                    // 时间、片数当天生效；次数变化从明天起，今天继续按旧方案打卡
+                    val countChanged = newTimes.size != plan.doses
+                    val effective = effectiveFromFor(today, plan.doses, newTimes.size)
                     val reg = Regimen(
-                        effectiveFrom = today.toString(),
+                        effectiveFrom = effective.toString(),
                         drugName = name.trim().ifBlank { plan.name },
-                        pills = pills,
-                        slotTimes = times.joinToString(",")
+                        pills = newPills.firstOrNull() ?: 1,
+                        slotTimes = newTimes.joinToString(","),
+                        presetKey = key,
+                        components = comps.joinToString(","),
+                        slotPills = newPills.joinToString(",")
                     )
                     withContext(Dispatchers.IO) { regimenDao.upsert(reg) }
-                    // 新方案从今天起生效，旧记录按旧方案算，不追溯
-                    Reminder.schedule(context, Plan(reg.drugName, reg.pills, reg.times()))
+                    Reminder.schedule(context, reg.toPlan(fallbackMinute))
                     notifyVersion++
                     showRegimen = false
-                    toast = "方案已更新，从今天起生效"
+                    toast = if (countChanged) "方案已保存，明天起按新的次数" else "方案已更新，从今天起生效"
                 }
             },
             onDismiss = { showRegimen = false }
@@ -2255,108 +2277,266 @@ private fun MinePage(
     }
 }
 
-// 方案弹层：药名 / 每次片数 / 一天几剂 / 每剂时间。保存后从今天起生效，旧记录不追溯。
+// 方案弹层：替拉依 / 齐拉依 / 自定义。预设绑定次数与成分，时间与每剂片数可改。
+// 说明书按成分走，跟「替拉依」这种合并叫法无关。
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RegimenSheet(
     initial: Plan,
-    onSave: (String, Int, List<Int>) -> Unit,
+    onSave: (presetKey: String, name: String, components: List<String>, pills: List<Int>, times: List<Int>) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    var presetKey by remember(initial) {
+        mutableStateOf(presetFor(initial.presetKey)?.key ?: PRESET_CUSTOM)
+    }
     var name by remember(initial) { mutableStateOf(initial.name) }
-    var pills by remember(initial) { mutableIntStateOf(initial.pills) }
-    var doses by remember(initial) { mutableIntStateOf(initial.doses.coerceIn(1, 2)) }
-    var times by remember(initial) {
-        val first = initial.times.firstOrNull() ?: (22 * 60)
+    var comps by remember(initial) { mutableStateOf(initial.components.toSet()) }
+    var times by remember(initial) { mutableStateOf(initial.times.ifEmpty { listOf(22 * 60) }) }
+    var pills by remember(initial) {
         mutableStateOf(
-            if (initial.times.size >= 2) initial.times.take(2)
-            else listOf(first, (first + 12 * 60) % 1440)
+            initial.pills.ifEmpty { listOf(3) }.let { p ->
+                if (p.size >= times.size) p.take(times.size)
+                else p + List(times.size - p.size) { p.last() }
+            }
         )
     }
+    val preset = presetFor(presetKey)
+
+    fun applyPreset(p: RegimenPreset) {
+        presetKey = p.key
+        name = p.name
+        comps = p.components.toSet()
+        times = p.times
+        pills = p.pills
+    }
+
+    fun setDoses(n: Int) {
+        val first = times.firstOrNull() ?: (22 * 60)
+        times = if (n <= 1) listOf(first)
+        else listOf(first, times.getOrNull(1) ?: ((first + 12 * 60) % 1440))
+        pills = List(n) { pills.getOrElse(it) { pills.lastOrNull() ?: 1 } }
+    }
+
+    fun orderedComps(): List<String> = MED_COMPONENTS.map { it.key }.filter { it in comps }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = Paper,
         contentColor = Ink,
         dragHandle = { SheetHandle() }
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp).imePadding()
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 30.dp)
+                .imePadding()
         ) {
             Text("我的方案", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
             Spacer(Modifier.height(6.dp))
             Text(
-                "改动从今天起生效。以前的日子按当时的方案算，不追溯。",
+                "预设绑定次数和成分。时间、每剂片数可以改；次数变了从明天起生效。",
                 fontSize = 13.sp, color = Mid, lineHeight = 20.sp
             )
-            Spacer(Modifier.height(16.dp))
-            Field(name, "药名 · 可以写简称", { name = it })
-            Spacer(Modifier.height(16.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("每次片数", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink)
-                    Spacer(Modifier.height(1.dp))
-                    Text("$pills 片", fontSize = 12.sp, color = Mid)
-                }
-                StepButton("−", enabled = pills > 1) { pills-- }
-                Spacer(Modifier.width(10.dp))
-                StepButton("+", enabled = pills < 10) { pills++ }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text("一天几次", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink)
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(14.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(1 to "一天一次", 2 to "一天两次").forEach { (n, label) ->
-                    val on = doses == n
-                    Box(
+                REGIMEN_PRESETS.forEach { p ->
+                    val on = presetKey == p.key
+                    Column(
                         Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (on) Ink else Color(0x0F1D1D1A))
-                            .clickable { doses = n }
-                            .padding(vertical = 11.dp),
-                        contentAlignment = Alignment.Center
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (on) Ink else Card)
+                            .clickable(enabled = !on) { applyPreset(p) }
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
                     ) {
                         Text(
-                            label, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                            color = if (on) Color(0xFFF2F3EC) else Ink
+                            p.name, fontSize = 14.sp, fontWeight = FontWeight.Black,
+                            color = if (on) Color(0xFFF4F5F0) else Ink
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            p.note, fontSize = 10.sp, lineHeight = 14.sp,
+                            color = if (on) Color(0x99F4F5F0) else Mid
                         )
                     }
                 }
+                val on = presetKey == PRESET_CUSTOM
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (on) Ink else Card)
+                        .clickable(enabled = !on) {
+                            presetKey = PRESET_CUSTOM
+                            comps = emptySet()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        "自定义", fontSize = 14.sp, fontWeight = FontWeight.Black,
+                        color = if (on) Color(0xFFF4F5F0) else Ink
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "名称、次数、成分自己填", fontSize = 10.sp, lineHeight = 14.sp,
+                        color = if (on) Color(0x99F4F5F0) else Mid
+                    )
+                }
             }
-            Spacer(Modifier.height(14.dp))
-            for (i in 0 until doses) {
+
+            if (preset == null) {
+                Spacer(Modifier.height(14.dp))
+                Field(name, "药名 · 可以写简称", { name = it })
+                Spacer(Modifier.height(14.dp))
+                Text("一天几次", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1 to "一天一次", 2 to "一天两次").forEach { (n, label) ->
+                        val on = times.size == n
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (on) Ink else Color(0x0F1D1D1A))
+                                .clickable { setDoses(n) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                label, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                color = if (on) Color(0xFFF2F3EC) else Ink
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "每剂的安排", fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                color = Mid, letterSpacing = 1.2.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            for (i in times.indices) {
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(Card)
-                        .clickable {
-                            TimePickerDialog(
-                                context,
-                                { _, h, m ->
-                                    times = times.toMutableList().also { it[i] = h * 60 + m }
-                                },
-                                times[i] / 60, times[i] % 60, true
-                            ).show()
-                        }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                TimePickerDialog(
+                                    context,
+                                    { _, h, m ->
+                                        times = times.toMutableList().also { it[i] = h * 60 + m }
+                                    },
+                                    times[i] / 60, times[i] % 60, true
+                                ).show()
+                            }
+                            .padding(vertical = 2.dp)
+                    ) {
+                        Text(
+                            if (times.size == 1) "每天的提醒时间" else "第 ${i + 1} 剂 · ${slotPart(times[i])}",
+                            fontSize = 13.sp, color = Ink
+                        )
+                        Spacer(Modifier.height(1.dp))
+                        Text(
+                            "${slotTimeText(times[i])} · 点时间可改",
+                            fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = SugarDeep
+                        )
+                    }
+                    StepButton("−", enabled = (pills.getOrNull(i) ?: 1) > 1) {
+                        pills = pills.toMutableList().also { it[i] = (it.getOrNull(i) ?: 1) - 1 }
+                    }
                     Text(
-                        if (doses == 1) "每天的提醒时间" else "第 ${i + 1} 剂",
-                        modifier = Modifier.weight(1f),
-                        fontSize = 13.sp, color = Ink
+                        "${pills.getOrElse(i) { 1 }} 片",
+                        modifier = Modifier.width(40.dp),
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink,
+                        textAlign = TextAlign.Center
                     )
-                    Text(slotTimeText(times[i]), fontSize = 15.sp, fontWeight = FontWeight.Black, color = SugarDeep)
-                    Spacer(Modifier.width(4.dp))
-                    Text("改 ›", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
+                    StepButton("+", enabled = (pills.getOrNull(i) ?: 1) < 10) {
+                        pills = pills.toMutableList().also { it[i] = (it.getOrNull(i) ?: 1) + 1 }
+                    }
                 }
-                if (i != doses - 1) Spacer(Modifier.height(8.dp))
+                if (i != times.size - 1) Spacer(Modifier.height(8.dp))
             }
+
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "成分 · 决定说明书", fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                color = Mid, letterSpacing = 1.2.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            if (preset != null) {
+                Text(componentsText(preset.components), fontSize = 13.sp, color = Ink)
+                Spacer(Modifier.height(2.dp))
+                Text("由预设决定，不能单独改。", fontSize = 11.sp, color = Mid)
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MED_COMPONENTS.forEach { c ->
+                        val on = c.key in comps
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (on) SugarDeep else Color(0x0F1D1D1A))
+                                .clickable {
+                                    comps = if (on) comps - c.key else comps + c.key
+                                }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                c.label, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                                color = if (on) Color(0xFFF7F1E6) else Ink
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text("可以跳过；不选成分就没有说明书。", fontSize = 11.sp, color = Mid)
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Card).padding(14.dp)) {
+                Column {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("说明书", modifier = Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(
+                            if (comps.isEmpty()) "未选成分" else "未下载",
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                            color = if (comps.isEmpty()) Mid else SugarDeep
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (comps.isEmpty()) "选了成分后，这里会列出对应的官方说明书。"
+                        else componentsText(if (preset != null) preset.components else orderedComps()) + " · 各 1 份",
+                        fontSize = 12.sp, color = Mid, lineHeight = 18.sp
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text("下载在下一版提供，下载后可离线看。", fontSize = 11.sp, color = Color(0x991D1D1A))
+                }
+            }
+
             Spacer(Modifier.height(20.dp))
-            InkButton("保存方案") { onSave(name, pills, times.take(doses).sorted()) }
+            InkButton("保存方案") {
+                val pairs = times.zip(pills).sortedBy { it.first }
+                val finalComps = if (preset != null) preset.components else orderedComps()
+                val finalName = if (preset != null) preset.name else name
+                onSave(presetKey, finalName, finalComps, pairs.map { it.second }, pairs.map { it.first })
+            }
         }
     }
 }

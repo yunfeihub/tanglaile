@@ -66,6 +66,9 @@ object Backup {
                             .put("drugName", r.drugName)
                             .put("pills", r.pills)
                             .put("slotTimes", r.slotTimes)
+                            .put("presetKey", r.presetKey)
+                            .put("components", r.components)
+                            .put("slotPills", r.slotPills)
                     )
                 }
             })
@@ -131,6 +134,9 @@ object Backup {
                             drugName = r.optString("drugName", "替拉依"),
                             pills = r.optInt("pills", 3),
                             slotTimes = r.optString("slotTimes", (22 * 60).toString()),
+                            presetKey = r.optString("presetKey", ""),
+                            components = r.optString("components", ""),
+                            slotPills = r.optString("slotPills", ""),
                         )
                     )
                 }
