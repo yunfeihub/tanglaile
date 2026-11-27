@@ -1,7 +1,12 @@
 package com.tanglaile.app.ocr
 
-import android.content.Context
-import android.net.Uri
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.os.Handler
+import android.os.Looper
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -10,6 +15,7 @@ import com.tanglaile.app.data.Metric
 import com.tanglaile.app.data.MetricKind
 import com.tanglaile.app.data.Metrics
 import java.io.File
+import java.io.FileOutputStream
 import java.time.LocalDate
 import kotlin.math.abs
 import kotlin.math.max
@@ -33,27 +39,152 @@ data class ParsedReport(
     val pending: Int
 )
 
-// 本机识别：ML Kit 中文模型随包内置，照片不上传
+enum class OcrPhase { Quick, Probing }
+
+// 本机识别：ML Kit 中文模型随包内置，照片不上传。
+// 报告常被竖着拍（文字转了 90°/180°/270°）。实测 ML Kit 对四个方向都能把字认出来，
+// 靠「认出几个项目」分不出方向；但它返回的行框形状会说：文字躺倒时每行都是竖长框。
+// 所以先按 0° 认一遍——横框多就是横着放（再翻 180° 核对是不是倒放，倒放时数值会排到参考范围后面）；
+// 竖框多就是躺倒了，另外三个方向各试一次，取分数最高的方向回全图重认，并把照片转正存回原文件。
 object LabOcr {
+    private const val FULL_MAX = 2400
+    private const val PROBE_MAX = 1000
+    private val main = Handler(Looper.getMainLooper())
+
     private val recognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
 
+    private class OcrPick(val report: ParsedReport, val score: Int, val horizontal: Boolean)
+
+    // probe = false：手动转过方向后按当前方向认，不再自动探测——
+    // 自动探测定错方向时，重认会把用户刚转的方向又转回去
     fun recognize(
-        context: Context,
         file: File,
+        onPhase: (OcrPhase) -> Unit,
         onDone: (ParsedReport) -> Unit,
-        onError: (Throwable) -> Unit
+        onError: (Throwable) -> Unit,
+        probe: Boolean = true
     ) {
-        val image = try {
-            InputImage.fromFilePath(context, Uri.fromFile(file))
-        } catch (e: Exception) {
-            onError(e)
-            return
+        post { onPhase(OcrPhase.Quick) }
+        Thread({
+            try {
+                val upright = decodeUpright(file.absolutePath, FULL_MAX)
+                    ?: throw IllegalStateException("decode failed")
+                var best = recognizeBitmap(upright)
+                var rotation = 0
+
+                if (probe) {
+                    // 横着放：只翻 180 核对正反，不算「换方向」，进度文案不动；
+                    // 躺倒了：三个方向都试，这时才提示「图有点歪」
+                    val candidates = if (best.horizontal) {
+                        intArrayOf(180)
+                    } else {
+                        post { onPhase(OcrPhase.Probing) }
+                        intArrayOf(90, 180, 270)
+                    }
+                    val small = decodeUpright(file.absolutePath, PROBE_MAX) ?: upright
+                    for (deg in candidates) {
+                        val turned = rotate(small, deg)
+                        val pick = recognizeBitmap(turned)
+                        turned.recycle()
+                        // 平手不换方向：分数相同留在先试的方向，不白转一道
+                        if (pick.score > best.score) {
+                            best = pick
+                            rotation = deg
+                        }
+                    }
+                    if (small !== upright) small.recycle()
+                }
+
+                if (rotation != 0) {
+                    // 探测用的是缩小图，定下方向后回全图再认一遍；全图反而更差时才用探测结果
+                    val turned = rotate(upright, rotation)
+                    val full = recognizeBitmap(turned)
+                    if (full.score >= best.score) best = full
+                    runCatching { writeUpright(file, turned) }
+                    turned.recycle()
+                }
+                upright.recycle()
+
+                if (best.report.values.isEmpty()) throw IllegalStateException("no values")
+                val done = best.report
+                post { onDone(done) }
+            } catch (e: Throwable) {
+                post { onError(e) }
+            }
+        }, "lab-ocr").start()
+    }
+
+    /** 核对页「转一下」：照片顺时针转 90° 后落回原文件 */
+    fun rotatePhotoClockwise(file: File): Boolean {
+        val upright = decodeUpright(file.absolutePath, FULL_MAX) ?: return false
+        val turned = rotate(upright, 90)
+        if (turned !== upright) upright.recycle()
+        val ok = writeUpright(file, turned)
+        turned.recycle()
+        return ok
+    }
+
+    /** 按最长边采样解码，并按 EXIF 转正：相机把方向写在 EXIF 里，不转就永远认横向 */
+    fun decodeUpright(path: String, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
+        val src = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: return null
+        val orientation = runCatching {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val turned = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> rotate(src, 90)
+            ExifInterface.ORIENTATION_ROTATE_180 -> rotate(src, 180)
+            ExifInterface.ORIENTATION_ROTATE_270 -> rotate(src, 270)
+            else -> src
         }
-        recognizer.process(image)
-            .addOnSuccessListener { text -> onDone(LabParser.parse(text.asTableRows())) }
-            .addOnFailureListener { e -> onError(e) }
+        if (turned !== src) src.recycle()
+        return turned
+    }
+
+    private fun post(block: () -> Unit) = main.post(block)
+
+    private fun recognizeBitmap(bitmap: Bitmap): OcrPick {
+        val text = Tasks.await(recognizer.process(InputImage.fromBitmap(bitmap, 0)))
+        val lines = text.textBlocks.flatMap { it.lines }
+        val h = lines.count { l -> l.boundingBox?.let { it.width() > it.height() } == true }
+        val v = lines.count { l -> l.boundingBox?.let { it.height() > it.width() } == true }
+        val raw = text.asTableRows()
+        val report = LabParser.parse(raw)
+        return OcrPick(report, LabParser.orientationScore(raw, h, v), h > v)
+    }
+
+    private fun rotate(src: Bitmap, degrees: Int): Bitmap {
+        val m = Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
+    // 先写临时文件再换名，写到一半失败也不会毁掉原照片
+    private fun writeUpright(file: File, src: Bitmap): Boolean {
+        val tmp = File(file.absolutePath + ".tmp")
+        val ok = runCatching {
+            FileOutputStream(tmp).use { src.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        }.getOrDefault(false) && tmp.length() > 0
+        if (!ok) {
+            tmp.delete()
+            return false
+        }
+        if (!tmp.renameTo(file)) {
+            file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+                return false
+            }
+        }
+        return true
     }
 }
 
@@ -100,6 +231,23 @@ object LabParser {
         val institution = findInstitution(lines)
         val values = Metrics.all.mapNotNull { parseMetric(it, lines) }
         return ParsedReport(date, institution, values, values.size, values.count { it.pending })
+    }
+
+    /**
+     * 方向打分。ML Kit 对四个方向都能把字认出来，光看「认出几个项目」分不出方向；
+     * 行框形状才行：文字躺倒时每行都是竖长框。横框数 - 竖框数 决定是不是躺倒；
+     * 同样横着的两个候选（正放 / 倒放）里，数值在参考范围之前的一侧是正放——
+     * 倒放时 ML Kit 会把每行从右往左念，参考范围就排到了数值前面。
+     * 权重让形状远大于顺序：一页 50 行，形状差 500 分，顺序差撑死几十。
+     */
+    internal fun orientationScore(raw: String, horizontal: Int, vertical: Int): Int {
+        val valueFirst = Regex(
+            """\d+(?:\.\d+)?\s*%?\s+\d+(?:\.\d+)?\s*%?\s*[-~～–—]\s*\d+(?:\.\d+)?"""
+        ).findAll(raw).count()
+        val refFirst = Regex(
+            """\d+(?:\.\d+)?\s*[-~～–—]\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?"""
+        ).findAll(raw).count()
+        return (horizontal - vertical) * 10 + valueFirst - refFirst
     }
 
     private fun findDate(lines: List<String>): LocalDate? {

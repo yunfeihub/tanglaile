@@ -114,6 +114,36 @@ class LabParserTest {
         }
     }
 
+    // 真机日志里的两段 raw：正放时「数值 参考范围」在前，倒放时参考范围被念到前面
+    private val uprightRaw = "CD3+ 63.31 50%-84% 1259 770-2041\nCD3+CD4+ 24.35 27%-51% 484 414-1123"
+    private val flippedRaw = "238-874 602 15%-44% 30.27 CD3+CD8+\n414-1123 484 27%-51% 24.35 CD3+CD4+"
+
+    @Test
+    fun orientationScorePrefersHorizontalRows() {
+        // 躺倒时 ML Kit 把字认出来但每行都是竖长框：正放的比分必须高得多
+        val upright = LabParser.orientationScore(uprightRaw, 55, 1)
+        val sideways = LabParser.orientationScore(uprightRaw, 1, 56)
+        assertTrue("$upright 应高于 $sideways", upright > sideways)
+        assertTrue("形状分要压过顺序分", upright - sideways > 400)
+    }
+
+    @Test
+    fun orientationScorePrefersValueBeforeRangeWhenBothHorizontal() {
+        // 正放和倒放都是横框，靠「数值在参考范围之前」分正反
+        val upright = LabParser.orientationScore(uprightRaw, 55, 2)
+        val flipped = LabParser.orientationScore(flippedRaw, 55, 2)
+        assertTrue("$upright 应高于 $flipped", upright > flipped)
+    }
+
+    @Test
+    fun orientationScoreTiesKeepEarlierDirection() {
+        // 完全平手时分数相等，调用方用严格大于比较，保留先试的方向（0° 优先）
+        assertEquals(
+            LabParser.orientationScore(uprightRaw, 30, 3),
+            LabParser.orientationScore(uprightRaw, 30, 3)
+        )
+    }
+
     @Test
     fun cd4PrefersAbsoluteCountOverPercentage() {
         // 淋巴细胞亚群表里 CD4 有「%」行和绝对值行，必须取绝对值

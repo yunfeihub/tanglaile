@@ -2,7 +2,6 @@ package com.tanglaile.app
 
 import android.app.DatePickerDialog
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,6 +68,7 @@ import com.tanglaile.app.data.Metrics
 import com.tanglaile.app.data.abnormalFor
 import com.tanglaile.app.notify.CheckupReminder
 import com.tanglaile.app.ocr.LabOcr
+import com.tanglaile.app.ocr.OcrPhase
 import com.tanglaile.app.ocr.ParsedReport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -197,6 +198,10 @@ fun CheckupPage(today: LocalDate) {
     var showNext by remember { mutableStateOf(false) }
     var pendingPhoto by remember { mutableStateOf<File?>(null) }
     var recognizing by remember { mutableStateOf(false) }
+    var ocrPhase by remember { mutableStateOf(OcrPhase.Quick) }
+    var draftEdited by remember { mutableStateOf(false) }
+    var askRotate by remember { mutableStateOf(false) }
+    var photoTick by remember { mutableIntStateOf(0) }
     var toast by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(toast) {
@@ -210,22 +215,50 @@ fun CheckupPage(today: LocalDate) {
         draft?.photoPath?.let { runCatching { File(it).delete() } }
         draft = null
         editing = null
+        draftEdited = false
+        photoTick = 0
     }
 
-    fun startRecognize(file: File) {
+    // keepOnFail：转方向后的重认失败时，照片和刚才认出的数字都留着
+    fun startRecognize(file: File, keepOnFail: Boolean = false, probe: Boolean = true) {
         recognizing = true
+        ocrPhase = OcrPhase.Quick
         LabOcr.recognize(
-            context, file,
+            file,
+            probe = probe,
+            onPhase = { ocrPhase = it },
             onDone = { parsed ->
                 recognizing = false
+                draftEdited = false
                 draft = draftFrom(parsed, today, file.absolutePath)
             },
             onError = {
                 recognizing = false
-                runCatching { file.delete() }
-                toast = "没认出来，换张清楚点的，或手动录入。"
+                if (keepOnFail) {
+                    toast = "转过了，这次没认出来，先按原来的数字留着。"
+                } else {
+                    runCatching { file.delete() }
+                    toast = "没认出来，换张清楚点的，或手动录入。"
+                }
             }
         )
+    }
+
+    fun rotateDraftPhoto() {
+        val path = draft?.photoPath ?: return
+        val file = File(path)
+        recognizing = true
+        ocrPhase = OcrPhase.Quick
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { LabOcr.rotatePhotoClockwise(file) }
+            if (!ok) {
+                recognizing = false
+                toast = "这张图转不动，换一张试试。"
+                return@launch
+            }
+            photoTick++
+            startRecognize(file, keepOnFail = true, probe = false)
+        }
     }
 
     val takeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
@@ -282,6 +315,7 @@ fun CheckupPage(today: LocalDate) {
                 )
             }
             draft = null
+            draftEdited = false
             toast = "已存好，可以在趋势里回看。"
         }
     }
@@ -317,13 +351,20 @@ fun CheckupPage(today: LocalDate) {
         when {
             draft != null -> CheckupReview(
                 draft = draft!!,
-                onChange = { draft = it },
+                photoTick = photoTick,
+                onChange = {
+                    draft = it
+                    draftEdited = true
+                },
                 onBack = { discardDraft() },
                 onSave = { saveDraft() },
                 onPickDate = {
                     pickDate(draft!!.date) { picked ->
                         val d = draft
-                        if (d != null) draft = d.copy(date = picked)
+                        if (d != null) {
+                            draft = d.copy(date = picked)
+                            draftEdited = true
+                        }
                     }
                 },
                 onEdit = { editing = it },
@@ -332,8 +373,10 @@ fun CheckupPage(today: LocalDate) {
                     if (d != null) {
                         val byKey = d.rows.associateBy { it.metric.key }
                         draft = d.copy(rows = Metrics.all.map { m -> byKey[m.key] ?: emptyRow(m) })
+                        draftEdited = true
                     }
-                }
+                },
+                onRotate = { if (draftEdited) askRotate = true else rotateDraftPhoto() }
             )
 
             trendMetric != null -> CheckupTrend(
@@ -386,7 +429,11 @@ fun CheckupPage(today: LocalDate) {
                         .padding(horizontal = 26.dp, vertical = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("正在本机识别", fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
+                    Text(
+                        if (ocrPhase == OcrPhase.Probing) "图有点歪，换个方向再看一次"
+                        else "正在看照片",
+                        fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink
+                    )
                     Spacer(Modifier.height(6.dp))
                     Text("照片不会离开这台手机。", fontSize = 12.sp, color = Mid)
                 }
@@ -413,6 +460,16 @@ fun CheckupPage(today: LocalDate) {
         )
     }
 
+    if (askRotate) {
+        RotateConfirmSheet(
+            onDismiss = { askRotate = false },
+            onRotate = {
+                askRotate = false
+                rotateDraftPhoto()
+            }
+        )
+    }
+
     editing?.let { idx ->
         val row = draft?.rows?.getOrNull(idx)
         if (row != null) {
@@ -425,6 +482,7 @@ fun CheckupPage(today: LocalDate) {
                         draft = d.copy(
                             rows = d.rows.toMutableList().also { it[idx] = row.copy(text = text, pending = false) }
                         )
+                        draftEdited = true
                     }
                     editing = null
                 }
@@ -1102,12 +1160,14 @@ private fun TrendChart(
 @Composable
 private fun CheckupReview(
     draft: Draft,
+    photoTick: Int,
     onChange: (Draft) -> Unit,
     onBack: () -> Unit,
     onSave: () -> Unit,
     onPickDate: () -> Unit,
     onEdit: (Int) -> Unit,
     onAddMissing: () -> Unit,
+    onRotate: () -> Unit,
 ) {
     val groups = MetricGroup.values()
         .map { g -> g to draft.rows.filter { it.metric.group == g } }
@@ -1134,6 +1194,46 @@ private fun CheckupReview(
                 )
             }
             Spacer(Modifier.height(12.dp))
+
+            if (draft.photoPath != null) {
+                val thumb = rememberBitmap(draft.photoPath, photoTick)
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(64.dp).clip(RoundedCornerShape(8.dp)).background(Paper),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (thumb != null) {
+                            Image(
+                                bitmap = thumb.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        } else {
+                            Text("图", fontSize = 12.sp, color = Faint)
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        "拍的原图",
+                        modifier = Modifier.weight(1f),
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink
+                    )
+                    Text(
+                        "转一下",
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(6.dp))
+                            .clickable(onClick = onRotate)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Ink
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+            }
 
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)) {
                 Column {
@@ -1252,6 +1352,54 @@ private fun CheckupReview(
                 fontSize = 10.5.sp, color = Faint
             )
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RotateConfirmSheet(
+    onDismiss: () -> Unit,
+    onRotate: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
+            Text("转了会重新识别", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "已经改过的数字会按新方向再认一遍，改过的就不算数了。",
+                fontSize = 13.sp, color = Mid, lineHeight = 20.sp
+            )
+            Spacer(Modifier.height(20.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(10.dp))
+                        .clickable(onClick = onDismiss)
+                        .padding(vertical = 13.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("算了", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                }
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Ink)
+                        .clickable(onClick = onRotate)
+                        .padding(vertical = 13.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("转一下", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0))
+                }
+            }
         }
     }
 }
@@ -1409,8 +1557,8 @@ private fun NextCheckupSheet(
 }
 
 @Composable
-private fun rememberBitmap(path: String?): Bitmap? {
-    val bmp by produceState<Bitmap?>(initialValue = null, path) {
+private fun rememberBitmap(path: String?, version: Int = 0): Bitmap? {
+    val bmp by produceState<Bitmap?>(initialValue = null, path, version) {
         value = if (path == null) null else withContext(Dispatchers.IO) {
             runCatching { decodeSampled(path) }.getOrNull()
         }
@@ -1418,12 +1566,6 @@ private fun rememberBitmap(path: String?): Bitmap? {
     return bmp
 }
 
-// 手机原图动辄 12MP，按最长边 1800 采样，详情与放大都不糊也不占内存
-private fun decodeSampled(path: String): Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    var sample = 1
-    while (bounds.outWidth / sample > 1800 || bounds.outHeight / sample > 1800) sample *= 2
-    return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-}
+// 手机原图动辄 12MP，按最长边 1800 采样，详情与放大都不糊也不占内存；
+// 顺便按 EXIF 转正，「转一下」把像素转正后文件路径不变，靠 version 重新取样
+private fun decodeSampled(path: String): Bitmap? = LabOcr.decodeUpright(path, 1800)
