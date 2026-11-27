@@ -1,0 +1,2239 @@
+package com.tanglaile.app
+
+import android.Manifest
+import android.app.AlarmManager
+import android.app.TimePickerDialog
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.room.withTransaction
+import com.tanglaile.app.data.AppDb
+import com.tanglaile.app.data.AppLock
+import com.tanglaile.app.data.Backup
+import com.tanglaile.app.data.CheckupMeta
+import com.tanglaile.app.data.DStatus
+import com.tanglaile.app.data.DoseDao
+import com.tanglaile.app.data.DoseReason
+import com.tanglaile.app.data.DoseRecord
+import com.tanglaile.app.data.Meta
+import com.tanglaile.app.data.PeriodStats
+import com.tanglaile.app.data.Streak
+import com.tanglaile.app.data.checkedIn
+import com.tanglaile.app.data.countPeriod
+import com.tanglaile.app.data.longestStreak
+import com.tanglaile.app.data.reasonCounts
+import com.tanglaile.app.data.statusFor
+import com.tanglaile.app.notify.CheckupReminder
+import com.tanglaile.app.notify.Reminder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+
+internal val Bg = Color(0xFFE9EAE4)
+internal val Foil = Color(0xFFEDEEE8)
+internal val Card = Color(0xFFF4F5F0)
+internal val Paper = Color(0xFFFAFBF7)
+internal val Ink = Color(0xFF1D1D1A)
+internal val Mid = Color(0xFF61625B)
+internal val Faint = Color(0xFFB9BAB2)
+internal val Sugar = Color(0xFFAD5A22)
+internal val SugarDeep = Color(0xFF8F4A1F)
+internal val Green = Color(0xFF5E7A57)
+internal val Miss = Color(0xFFA6473B)
+internal val TodayFill = Color(0xFFE7EEE3)
+
+// 计划服药时间存在 Meta.planMinute：页面文案、提醒调度、按时窗口都从那里取值
+private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd")
+
+private val WEEK = listOf("日", "一", "二", "三", "四", "五", "六")
+private val MONTH_NAMES = listOf("一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月")
+
+// 药盒月卡与分析页共用同一个月统计口径（用户共识第 13 条）；计数走 data/DoseStats 的 countPeriod
+private fun monthStats(
+    recMap: Map<LocalDate, DoseRecord>,
+    shown: YearMonth,
+    today: LocalDate,
+    startDate: LocalDate,
+    floorDate: LocalDate,
+): PeriodStats {
+    val isCurrent = YearMonth.from(today) == shown
+    val from = if (shown == YearMonth.from(floorDate)) floorDate else shown.atDay(1)
+    val to = when {
+        !isCurrent -> shown.atEndOfMonth()
+        checkedIn(recMap, today) -> today
+        else -> today.minusDays(1)
+    }
+    return countPeriod(recMap, from, to, today, startDate)
+}
+
+// 应用锁的会话记忆：同一进程内解开过就不再重复问（转屏重建也不问）；进程被杀后重新上锁
+private object LockSession {
+    var unlocked = false
+}
+
+class MainActivity : FragmentActivity() {
+    private var notifGranted by mutableStateOf(false)
+    private var unlocked by mutableStateOf(false)
+    private var leftAt = 0L
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        notifGranted = Reminder.notificationsGranted(this)
+        Reminder.ensureChannel(this)
+        Reminder.schedule(this)
+        CheckupReminder.schedule(this)
+        // 冷启动：开了应用锁就先锁着
+        unlocked = !AppLock.enabled(this) || LockSession.unlocked
+        setContent {
+            if (!unlocked) LockScreen(onUnlocked = { LockSession.unlocked = true; unlocked = true })
+            else if (notifGranted) App()
+            else NotifGate(onRefresh = { notifGranted = Reminder.notificationsGranted(this) })
+        }
+    }
+
+    // 离开超过 1 分钟再回来要重新解锁；短暂切走（看通知、拍照回来）不打断
+    override fun onStop() {
+        super.onStop()
+        leftAt = SystemClock.elapsedRealtime()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (leftAt > 0L &&
+            SystemClock.elapsedRealtime() - leftAt >= 60_000L &&
+            AppLock.enabled(this)
+        ) {
+            LockSession.unlocked = false
+            unlocked = false
+        }
+        leftAt = 0L
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 用户可能去系统设置里开了通知/精确闹钟，回到前台时刷新门槛状态
+        notifGranted = Reminder.notificationsGranted(this)
+        if (notifGranted) {
+            Reminder.schedule(this)
+            CheckupReminder.schedule(this)
+        }
+    }
+}
+
+// 通知权限是硬门槛：没开通知就不进主界面（用户共识第 6 条）。
+// 精确闹钟、电池白名单、自启动是建议项，不拦人。
+@Composable
+private fun NotifGate(onRefresh: () -> Unit) {
+    val context = LocalContext.current
+    var asked by remember { mutableStateOf(false) }
+    val sdk33 = Build.VERSION.SDK_INT >= 33
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        asked = true
+        onRefresh()
+    }
+
+    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 22.dp)
+        ) {
+            Spacer(Modifier.height(30.dp))
+            Text("通知", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 2.sp)
+            Spacer(Modifier.height(6.dp))
+            Text("先打开提醒", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "不开通知，提醒就不会响，所以这一步不能跳过。\n通知里只有一句「该吃糖了」，不带药名，也不出现 HIV。",
+                fontSize = 14.sp, color = Mid, lineHeight = 22.sp
+            )
+
+            Spacer(Modifier.height(20.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)) {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("通知", modifier = Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Black, color = Ink)
+                        Text("必须", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Miss)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "每天 ${Meta.planText(context)} 提醒一次；点通知上的「吃过了」，直接在通知栏打卡。",
+                        fontSize = 12.5.sp, color = Mid, lineHeight = 19.sp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    InkButton(if (sdk33 && !asked) "开启通知" else "去系统设置打开") {
+                        if (sdk33 && !asked) {
+                            permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            startGate(context, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("开好回到这里，会自动继续。", fontSize = 11.sp, color = Mid)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Column { SystemGateRows() }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "这三项是建议，不开也能用；开了，深夜的提醒才更稳。",
+                modifier = Modifier.padding(horizontal = 4.dp),
+                fontSize = 11.sp, color = Mid, lineHeight = 18.sp
+            )
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun GateRow(title: String, desc: String, action: String, ok: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
+            Spacer(Modifier.height(2.dp))
+            Text(desc, fontSize = 11.5.sp, color = Mid, lineHeight = 17.sp)
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            action,
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .then(if (ok) Modifier else Modifier.clickable(onClick = onClick))
+                .border(1.dp, if (ok) Color.Transparent else Color(0x331D1D1A), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            fontSize = 11.5.sp, fontWeight = FontWeight.Bold,
+            color = if (ok) Green else Ink
+        )
+    }
+}
+
+// 回前台就 +1：从系统设置返回后，精确闹钟/电池白名单要重新读一遍
+@Composable
+private fun rememberResumeTick(): Int {
+    val owner = LocalLifecycleOwner.current
+    var tick by remember { mutableIntStateOf(0) }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) tick++
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    return tick
+}
+
+private fun exactAlarmOk(context: Context): Boolean =
+    Build.VERSION.SDK_INT < 31 ||
+        (context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() ?: false)
+
+private fun batteryOk(context: Context): Boolean =
+    context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+
+// 三项系统设置：门槛页和「我的 → 准点与后台」共用
+@Composable
+private fun SystemGateRows() {
+    val context = LocalContext.current
+    val tick = rememberResumeTick()
+    val exactOk = remember(tick) { exactAlarmOk(context) }
+    val batteryOk = remember(tick) { batteryOk(context) }
+
+    GateRow(
+        "精确闹钟", "让提醒准点响；没开也能收到，但可能晚几分钟。",
+        if (exactOk) "已开" else "去设置", ok = exactOk
+    ) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            startGate(context, Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}")))
+        }
+    }
+    GateRow(
+        "电池优化", "MIUI 会限制后台，允许后台运行后提醒更可靠。",
+        if (batteryOk) "已允许" else "去设置", ok = batteryOk
+    ) {
+        val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+        if (!startGate(context, direct)) startGate(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }
+    GateRow("自启动", "重启手机后，提醒要能自己排上。", "去设置", ok = false) {
+        val miui = Intent().setComponent(
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+        )
+        if (!startGate(context, miui)) {
+            startGate(context, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+        }
+    }
+}
+
+private fun startGate(context: android.content.Context, intent: Intent): Boolean = runCatching {
+    context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    true
+}.getOrDefault(false)
+
+@Composable
+fun App() {
+    val context = LocalContext.current
+    val dao = remember { AppDb.get(context).doseDao() }
+    val scope = rememberCoroutineScope()
+    val today = remember { LocalDate.now() }
+    // 导入备份后开始使用日会被改写，所以是可变状态而不是一次性读取
+    var startDate by remember { mutableStateOf(Meta.startDate(context)) }
+    val curMonth = remember(today) { YearMonth.from(today) }
+    // 月历下界与补记窗口对齐：最近 90 天、安装日、最早记录三者取最早
+    val earliestIso by remember { dao.observeEarliest() }.collectAsState(initial = null)
+    val floorDate = remember(startDate, earliestIso, today) {
+        val e = earliestIso?.let { LocalDate.parse(it) }
+        minOf(startDate, e ?: startDate, today.minusDays(90))
+    }
+    val firstMonth = remember(floorDate) { YearMonth.from(floorDate) }
+    var tab by remember { mutableStateOf(0) }
+    var shown by remember { mutableStateOf(curMonth) }
+    // 正式报告是全屏页：进去后隐藏底栏，像一份文书而不是第六个 tab
+    var showReport by remember { mutableStateOf(false) }
+    val canPrev = shown > firstMonth
+    val canNext = shown < curMonth
+
+    // 当前显示月的记录；Flow 驱动，写入后界面自动刷新
+    val records by remember(shown) {
+        dao.observeRange(shown.atDay(1).toString(), shown.atEndOfMonth().toString())
+    }.collectAsState(initial = emptyList())
+    val recMap = records.associateBy { LocalDate.parse(it.date) }
+
+    Column(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
+        Box(Modifier.weight(1f)) {
+            if (showReport) {
+                ReportPage(
+                    today = today, startDate = startDate, dao = dao,
+                    onClose = { showReport = false }
+                )
+            } else if (tab == 1) {
+                RecordPage(
+                    today = today, startDate = startDate, shown = shown,
+                    canPrev = canPrev, canNext = canNext,
+                    onPrev = { shown = shown.minusMonths(1) },
+                    onNext = { shown = shown.plusMonths(1) },
+                    recMap = recMap, dao = dao, scope = scope
+                )
+            } else if (tab == 2) {
+                CheckupPage(today = today)
+            } else if (tab == 3) {
+                AnalysisPage(
+                    today = today, startDate = startDate, floorDate = floorDate, shown = shown,
+                    canPrev = canPrev, canNext = canNext,
+                    onPrev = { shown = shown.minusMonths(1) },
+                    onNext = { shown = shown.plusMonths(1) },
+                    recMap = recMap,
+                    onOpenReport = { showReport = true }
+                )
+            } else if (tab == 4) {
+                MinePage(
+                    today = today, dao = dao, scope = scope,
+                    onImported = { startDate = Meta.startDate(context) }
+                )
+            } else {
+                TodayPage(
+                    today = today, startDate = startDate, floorDate = floorDate, shown = shown, curMonth = curMonth,
+                    canPrev = canPrev, canNext = canNext,
+                    onPrev = { shown = shown.minusMonths(1) },
+                    onNext = { shown = shown.plusMonths(1) },
+                    recMap = recMap, dao = dao, scope = scope,
+                    onOpenAnalysis = { tab = 3 },
+                    onOpenCheckup = { tab = 2 }
+                )
+            }
+        }
+        if (!showReport) TabBar(selected = tab, onSelect = { tab = it })
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TodayPage(
+    today: LocalDate,
+    startDate: LocalDate,
+    floorDate: LocalDate,
+    shown: YearMonth,
+    curMonth: YearMonth,
+    canPrev: Boolean,
+    canNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    recMap: Map<LocalDate, DoseRecord>,
+    dao: DoseDao,
+    scope: CoroutineScope,
+    onOpenAnalysis: () -> Unit,
+    onOpenCheckup: () -> Unit,
+) {
+    val context = LocalContext.current
+    var showUndo by remember { mutableStateOf(false) }
+    val isCurrent = shown == curMonth
+    val density = LocalDensity.current
+    var drag by remember { mutableStateOf(0f) }
+
+    val planMinute = Meta.planMinute(context)
+    val planText = Meta.planText(context)
+    val todayRec = recMap[today]
+    val takenToday = todayRec != null && todayRec.status != "MISSED"
+    val takenAt: LocalTime? = todayRec?.takenMinuteOfDay?.let { LocalTime.of(it / 60, it % 60) }
+    val minutesToPlan = ChronoUnit.MINUTES.between(LocalTime.now(), LocalTime.of(planMinute / 60, planMinute % 60)).toInt()
+
+    val days = shown.lengthOfMonth()
+    val offset = shown.atDay(1).dayOfWeek.value % 7
+    val rows = ((offset + days) + 6) / 7
+    // 统计口径与分析页共用：最早记录（或开始使用日）起、显示月内；今天只有打了卡才进分母
+    val stats = monthStats(recMap, shown, today, startDate, floorDate)
+    // 「晚」仍算服了，只有漏服不进按时数
+    val takenCount = stats.onTime + stats.late
+    val missedText = when {
+        stats.missed == 0 -> ""
+        stats.missed == 1 -> "一次漏服"
+        else -> "${stats.missed} 次漏服"
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.weight(1f)) {
+            Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "‹",
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = canPrev, onClick = onPrev)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        color = if (canPrev) Ink else Color(0x221D1D1A)
+                    )
+                    Text(
+                        "${MONTH_NAMES[shown.monthValue - 1]} · 糖盒",
+                        modifier = Modifier.weight(1f),
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid,
+                        letterSpacing = 2.sp, textAlign = TextAlign.Center
+                    )
+                    Text(
+                        "›",
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = canNext, onClick = onNext)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        color = if (canNext) Ink else Color(0x221D1D1A)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                if (isCurrent) {
+                    Text(
+                        if (takenToday) "今晚这颗，已经吃了。" else "今晚 $planText，替拉依 3 片",
+                        fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        when {
+                            takenToday -> "${takenAt?.format(TIME_FMT)} 记录，点 ${today.dayOfMonth} 号那格可以撤销。"
+                            minutesToPlan >= 0 -> "还有 $minutesToPlan 分钟。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
+                            else -> "过点了。点 ${today.dayOfMonth} 号那格，把糖补上。"
+                        },
+                        fontSize = 13.sp, color = Mid
+                    )
+                } else {
+                    Text(
+                        if (stats.days == 0) "${MONTH_NAMES[shown.monthValue - 1]}：没有记录"
+                        else "${MONTH_NAMES[shown.monthValue - 1]}：${takenCount} / ${stats.days} 天按时",
+                        fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (stats.days == 0) "补记过的日子会出现在这里。"
+                        else "漏服 ${stats.missed} 次 · 延迟 ${stats.late} 次。改记录去记录页。",
+                        fontSize = 13.sp, color = Mid
+                    )
+                }
+            }
+
+            // 日历卡占满标题以下的全部高度：格子随屏幕变高，空格不再浮在页面中间
+            Box(
+                Modifier
+                    .weight(1f)
+                    .pointerInput(canPrev, canNext) {
+                        val threshold = with(density) { 60.dp.toPx() }
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                if (drag > threshold && canPrev) onPrev()
+                                else if (drag < -threshold && canNext) onNext()
+                                drag = 0f
+                            },
+                            onDragCancel = { drag = 0f }
+                        ) { change, amount ->
+                            change.consume()
+                            drag += amount
+                        }
+                    }
+                    .padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 10.dp)
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Card)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth()) {
+                        WEEK.forEach {
+                            Text(
+                                it, modifier = Modifier.weight(1f), textAlign = TextAlign.Center,
+                                fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0x941D1D1A)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Column(Modifier.weight(1f)) {
+                        for (row in 0 until rows) {
+                            Row(Modifier.weight(1f).fillMaxWidth()) {
+                                for (col in 0 until 7) {
+                                    val dayNum = row * 7 + col - offset + 1
+                                    Box(Modifier.weight(1f).fillMaxHeight().padding(3.dp)) {
+                                        if (dayNum in 1..days) {
+                                            val date = shown.atDay(dayNum)
+                                            Cell(
+                                                day = dayNum,
+                                                status = statusFor(recMap[date], date, today, startDate),
+                                                isToday = isCurrent && date == today,
+                                                todayTimeLabel = takenAt?.format(TIME_FMT) ?: planText,
+                                                onTap = {
+                                                    if (takenToday) showUndo = true
+                                                    else scope.launch(Dispatchers.IO) {
+                                                        val now = LocalTime.now()
+                                                        val minute = now.hour * 60 + now.minute
+                                                        val onTime = minute >= (planMinute - 120).coerceAtLeast(0) &&
+                                                            minute <= planMinute + 120
+                                                        dao.upsert(
+                                                            DoseRecord(
+                                                                date = today.toString(),
+                                                                status = if (onTime) "TAKEN" else "LATE",
+                                                                takenMinuteOfDay = minute
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Stamp(15.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text("已服", fontSize = 11.sp, color = Mid)
+                        Spacer(Modifier.width(18.dp))
+                        MissMark(13.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text("漏服", fontSize = 11.sp, color = Mid)
+                        Spacer(Modifier.width(18.dp))
+                        Text("晚", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
+                        Spacer(Modifier.width(5.dp))
+                        Text("延迟", fontSize = 11.sp, color = Mid)
+                    }
+                }
+            }
+        }
+
+        val nextCheckup = remember { CheckupMeta.nextDate(context) }
+        if (nextCheckup != null) {
+            val daysLeft = ChronoUnit.DAYS.between(today, nextCheckup).toInt()
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 8.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onOpenCheckup() }
+                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    when {
+                        daysLeft > 0 -> "复查 · ${nextCheckup.monthValue} 月 ${nextCheckup.dayOfMonth} 日 · 还有 $daysLeft 天"
+                        daysLeft == 0 -> "复查 · 就是今天"
+                        else -> "复查日过了 · 去改个日子"
+                    },
+                    modifier = Modifier.weight(1f),
+                    fontSize = 11.5.sp, color = Mid
+                )
+                Text("体检 ›", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Sugar)
+            }
+        }
+
+        Box(
+            Modifier
+                .padding(horizontal = 18.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Ink)
+                .clickable { onOpenAnalysis() }
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column {
+                    Text(
+                        if (isCurrent) "这个月" else "${MONTH_NAMES[shown.monthValue - 1]}",
+                        fontSize = 11.sp, color = Color(0x99F4F5F0)
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        when {
+                            stats.days == 0 && isCurrent -> "今晚 $planText，第一颗"
+                            stats.days == 0 -> "没有记录"
+                            missedText.isEmpty() -> "$takenCount / ${stats.days} 天按时"
+                            else -> "$takenCount / ${stats.days} 天按时 · $missedText"
+                        },
+                        fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0)
+                    )
+                }
+                Text("看分析", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD08A5A))
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+
+    if (showUndo) {
+        ModalBottomSheet(
+            onDismissRequest = { showUndo = false },
+            containerColor = Paper,
+            contentColor = Ink,
+            dragHandle = { SheetHandle() }
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
+                Text(
+                    "今天 · ${takenAt?.format(TIME_FMT) ?: planText} 已记录",
+                    fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("替拉依 3 片。撤销后，${today.dayOfMonth} 号会回到未服状态。", fontSize = 13.sp, color = Mid)
+                Spacer(Modifier.height(20.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, Miss.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                scope.launch(Dispatchers.IO) { dao.delete(today.toString()) }
+                                showUndo = false
+                            }
+                            .padding(vertical = 13.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("撤销记录", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Miss)
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Ink)
+                            .clickable { showUndo = false }
+                            .padding(vertical = 13.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("知道了", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 分析页：按月看依从率、每天一格与连续天数；口径与药盒月卡共用 monthStats
+@Composable
+private fun AnalysisPage(
+    today: LocalDate,
+    startDate: LocalDate,
+    floorDate: LocalDate,
+    shown: YearMonth,
+    canPrev: Boolean,
+    canNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    recMap: Map<LocalDate, DoseRecord>,
+    onOpenReport: () -> Unit,
+) {
+    val stats = monthStats(recMap, shown, today, startDate, floorDate)
+    val adherent = stats.onTime + stats.late
+    val rate = if (stats.days == 0) null else adherent * 100.0 / stats.days
+    val rateText = when {
+        rate == null -> "—"
+        rate == rate.toInt().toDouble() -> rate.toInt().toString()
+        else -> "%.1f".format(rate)
+    }
+
+    val from = stats.from
+    val to = stats.to
+    val best = if (from != null && to != null) longestStreak(recMap, from, to, today, startDate)
+    else Streak(0, null, null)
+    val streakRange = if (best.start != null && best.end != null)
+        "${best.start!!.format(DATE_FMT)} → ${best.end!!.format(DATE_FMT)}"
+    else "还没有连续记录"
+    val reasons = if (from != null && to != null) reasonCounts(recMap, from, to, today, startDate)
+    else emptyMap()
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "‹",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = canPrev, onClick = onPrev)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    color = if (canPrev) Ink else Color(0x221D1D1A)
+                )
+                Text(
+                    "${MONTH_NAMES[shown.monthValue - 1]} · 分析",
+                    modifier = Modifier.weight(1f),
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid,
+                    letterSpacing = 2.sp, textAlign = TextAlign.Center
+                )
+                Text(
+                    "›",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = canNext, onClick = onNext)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    color = if (canNext) Ink else Color(0x221D1D1A)
+                )
+            }
+            // 报告入口放页首（spec 信息架构），复查要出示时不用翻到页尾
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenReport)
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("正式报告 · 复查时给医生看", modifier = Modifier.weight(1f), fontSize = 11.5.sp, color = Mid)
+                Text("生成 ›", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Sugar)
+            }
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(rateText, fontSize = 62.sp, fontWeight = FontWeight.Black, color = Ink)
+                Text(
+                    "%", modifier = Modifier.padding(bottom = 12.dp),
+                    fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.padding(bottom = 8.dp)) {
+                    Text(
+                        if (shown == YearMonth.from(today)) "本月依从率"
+                        else "${MONTH_NAMES[shown.monthValue - 1]}依从率",
+                        fontSize = 13.sp, color = Mid
+                    )
+                    Text(
+                        when {
+                            rate == null -> "还没有可算的日子"
+                            rate >= 95 -> "在 95% 红线之上"
+                            else -> "低于 95% 红线"
+                        },
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        color = when {
+                            rate == null -> Mid
+                            rate >= 95 -> Green
+                            else -> Miss
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Box(
+            Modifier.padding(horizontal = 18.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)
+        ) {
+            Column {
+                Text(
+                    "每天一格 · ${MONTH_NAMES[shown.monthValue - 1]}",
+                    fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.2.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    for (dayNum in 1..shown.lengthOfMonth()) {
+                        val date = shown.atDay(dayNum)
+                        val st = statusFor(recMap[date], date, today, startDate)
+                        val isToday = date == today
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(
+                                    when (st) {
+                                        DStatus.Taken -> Green
+                                        DStatus.Late -> SugarDeep
+                                        DStatus.Missed -> Miss.copy(alpha = 0.16f)
+                                        null -> Color(0x0F1D1D1A)
+                                    }
+                                )
+                                .then(
+                                    if (isToday && st == null)
+                                        Modifier.border(1.dp, Green.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                    else Modifier
+                                )
+                        ) {
+                            if (st == DStatus.Missed) {
+                                Canvas(Modifier.matchParentSize()) {
+                                    val step = 6.dp.toPx()
+                                    var x = -size.height
+                                    while (x < size.width) {
+                                        drawLine(
+                                            Miss.copy(alpha = 0.5f),
+                                            Offset(x, size.height), Offset(x + size.height, 0f),
+                                            1.dp.toPx()
+                                        )
+                                        x += step
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("1", fontSize = 10.sp, color = Faint)
+                    Text("15", fontSize = 10.sp, color = Faint)
+                    Text("${shown.lengthOfMonth()}", fontSize = 10.sp, color = Faint)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    LegendDot(Green, "已服")
+                    LegendDot(SugarDeep, "延迟")
+                    LegendDot(Miss.copy(alpha = 0.28f), "漏服")
+                    LegendDot(Color(0x1A1D1D1A), "无记录")
+                }
+                if (rate != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Canvas(Modifier.fillMaxWidth().height(10.dp)) {
+                        val h = 4.dp.toPx()
+                        val y = (size.height - h) / 2f
+                        drawRoundRect(Color(0x141D1D1A), Offset(0f, y), Size(size.width, h), CornerRadius(h / 2f))
+                        val w = size.width * (rate / 100.0).toFloat()
+                        if (w > 0f) {
+                            drawRoundRect(
+                                if (rate >= 95) Green else SugarDeep,
+                                Offset(0f, y), Size(w, h), CornerRadius(h / 2f)
+                            )
+                        }
+                        val tickX = size.width * 0.95f
+                        drawLine(Miss, Offset(tickX, 0f), Offset(tickX, size.height), 1.5.dp.toPx())
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.fillMaxWidth()) {
+                        Text("0", Modifier.align(Alignment.CenterStart), fontSize = 10.sp, color = Faint)
+                        Text("100", Modifier.align(Alignment.CenterEnd), fontSize = 10.sp, color = Faint)
+                        Text(
+                            "95% 红线", Modifier.align(Alignment.CenterEnd).padding(end = 20.dp),
+                            fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Miss
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text("破线就是耐药风险开始累积", fontSize = 11.sp, color = Mid)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.padding(horizontal = 18.dp).fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Card).padding(14.dp)) {
+                Column {
+                    Text("本月最长连续", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("${best.days}", fontSize = 32.sp, fontWeight = FontWeight.Black, color = Ink)
+                        Text(" 天", fontSize = 13.sp, color = Mid, modifier = Modifier.padding(bottom = 4.dp))
+                    }
+                    Text(streakRange, fontSize = 11.sp, color = Mid)
+                }
+            }
+            Box(Modifier.weight(1.2f).clip(RoundedCornerShape(14.dp)).background(Card).padding(14.dp)) {
+                Column {
+                    Text("这个月", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
+                    Spacer(Modifier.height(6.dp))
+                    CountRow("已服", adherent, Green)
+                    CountRow("其中延迟", stats.late, SugarDeep)
+                    CountRow("漏服", stats.missed, Miss)
+                    Spacer(Modifier.height(4.dp))
+                    Text("延迟也算吃到了，只有漏服不计。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
+                }
+            }
+        }
+
+        // 原因分布：只统计漏服与延迟；没填也占一行，分布不骗人
+        if (reasons.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Box(
+                Modifier.padding(horizontal = 18.dp).fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)
+            ) {
+                Column {
+                    Text(
+                        "漏服与延迟的原因",
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.2.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val maxCount = reasons.values.maxOrNull() ?: 1
+                    reasons.entries
+                        .sortedWith(compareBy({ it.key == null }, { -it.value }))
+                        .forEach { (r, n) ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    r?.label ?: "没填",
+                                    modifier = Modifier.width(52.dp),
+                                    fontSize = 12.sp, color = if (r == null) Faint else Mid
+                                )
+                                Box(
+                                    Modifier.weight(1f).height(8.dp)
+                                        .clip(RoundedCornerShape(4.dp)).background(Color(0x0F1D1D1A))
+                                ) {
+                                    Box(
+                                        Modifier.fillMaxHeight()
+                                            .fillMaxWidth(n / maxCount.toFloat())
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (r == null) Color(0x331D1D1A) else Miss.copy(alpha = 0.7f))
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Text("$n 次", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            }
+                        }
+                    Spacer(Modifier.height(6.dp))
+                    Text("在记录页点开那天填写，可以不填。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text(
+            when {
+                stats.days == 0 -> "从第一颗开始，这里会长出你的节奏。"
+                stats.missed == 0 -> "这个月没有漏服。"
+                else -> "漏了就记上，数据不会骂你。"
+            },
+            Modifier.padding(horizontal = 22.dp),
+            fontSize = 12.sp, color = Mid, lineHeight = 18.sp
+        )
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+internal fun LegendDot(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(8.dp).height(8.dp).clip(RoundedCornerShape(2.dp)).background(color))
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 10.sp, color = Mid)
+    }
+}
+
+@Composable
+private fun CountRow(label: String, value: Int, color: Color) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, fontSize = 12.sp, color = Mid)
+        Text("$value 天", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = color)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RecordPage(
+    today: LocalDate,
+    startDate: LocalDate,
+    shown: YearMonth,
+    canPrev: Boolean,
+    canNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    recMap: Map<LocalDate, DoseRecord>,
+    dao: DoseDao,
+    scope: CoroutineScope,
+) {
+    var editDate by remember { mutableStateOf<LocalDate?>(null) }
+    // 补记窗口：最近 90 天；安装前无记录的日子不派生漏服
+    val windowStart = today.minusDays(90)
+
+    val from = maxOf(shown.atDay(1), windowStart)
+    val until = minOf(shown.atEndOfMonth(), today.minusDays(1))
+    val days = if (until.isBefore(from)) emptyList() else
+        generateSequence(from) { it.plusDays(1) }.takeWhile { !it.isAfter(until) }.toList()
+    val events = days.mapNotNull { d ->
+        when (statusFor(recMap[d], d, today, startDate)) {
+            DStatus.Missed -> Triple(d, DStatus.Missed, recMap[d])
+            DStatus.Late -> Triple(d, DStatus.Late, recMap[d])
+            else -> null
+        }
+    }.reversed()
+    val missedCount = events.count { it.second == DStatus.Missed }
+    val lateCount = events.count { it.second == DStatus.Late }
+
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "‹",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = canPrev, onClick = onPrev)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    color = if (canPrev) Ink else Color(0x221D1D1A)
+                )
+                Text(
+                    "${MONTH_NAMES[shown.monthValue - 1]} · 记录",
+                    modifier = Modifier.weight(1f),
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid,
+                    letterSpacing = 2.sp, textAlign = TextAlign.Center
+                )
+                Text(
+                    "›",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = canNext, onClick = onNext)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    color = if (canNext) Ink else Color(0x221D1D1A)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "漏了就记上，数据不会骂你",
+                fontSize = 24.sp, fontWeight = FontWeight.Black, color = Ink
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (events.isEmpty()) "这个月没有漏服，也没有延迟。"
+                else "本月 ${missedCount} 次漏服，${lateCount} 次延迟。都记在这里。",
+                fontSize = 13.sp, color = Mid
+            )
+        }
+
+        Column(
+            Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 18.dp, end = 18.dp, top = 14.dp)
+        ) {
+            events.forEach { (d, st, rec) ->
+                EventCard(d, st, rec) { editDate = d }
+                Spacer(Modifier.height(10.dp))
+            }
+            if (events.isEmpty()) {
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(16.dp)
+                ) {
+                    Text(
+                        if (days.none { recMap[it] != null }) "这个月还没有记录。想起来的，点下面补记。"
+                        else "这几天都记上了。有漏掉的，点下面补记。",
+                        fontSize = 13.sp, color = Mid
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { editDate = today.minusDays(1) }
+                    .drawBehind {
+                        drawRoundRect(
+                            color = Faint,
+                            style = Stroke(
+                                width = 1.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f))
+                            )
+                        )
+                    }
+                    .padding(vertical = 14.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("补记一天", fontSize = 14.sp, color = Mid)
+            }
+            Spacer(Modifier.height(18.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Sugar.copy(alpha = 0.07f)).padding(14.dp)) {
+                Column {
+                    Text("漏服之后", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "尽快补服；距下次不到 4 小时就跳过，别吃双倍。偶尔一次不会前功尽弃，反复漏才是耐药的原因。",
+                        fontSize = 13.sp, color = Ink, lineHeight = 21.sp
+                    )
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+
+    val d = editDate
+    if (d != null) {
+        EditSheet(
+            date = d,
+            minDate = windowStart,
+            maxDate = today,
+            rec = recMap[d],
+            onMove = { editDate = it },
+            onApply = { status, reason ->
+                scope.launch(Dispatchers.IO) {
+                    dao.upsert(
+                        DoseRecord(
+                            date = d.toString(), status = status,
+                            takenMinuteOfDay = null, reason = reason
+                        )
+                    )
+                }
+                editDate = null
+            },
+            onDelete = {
+                scope.launch(Dispatchers.IO) { dao.delete(d.toString()) }
+                editDate = null
+            },
+            onDismiss = { editDate = null }
+        )
+    }
+}
+
+@Composable
+private fun EventCard(d: LocalDate, st: DStatus, rec: DoseRecord?, onClick: () -> Unit) {
+    val isMissed = st == DStatus.Missed
+    val timeText = rec?.takenMinuteOfDay?.let { "%02d:%02d".format(it / 60, it % 60) }
+    val detail = when {
+        isMissed && rec != null -> "记下的漏服。点开可以改。"
+        isMissed -> "当天没有记录。点开可以补记。"
+        timeText != null -> "$timeText 吃的，超出了窗口。"
+        else -> "补记的延迟。"
+    }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Card)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        Column {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "%02d-%02d".format(d.monthValue, d.dayOfMonth),
+                        fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("周${WEEK[d.dayOfWeek.value % 7]}", fontSize = 12.sp, color = Mid)
+                }
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (isMissed) Miss.copy(alpha = 0.08f) else Sugar.copy(alpha = 0.10f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        if (isMissed) "漏服" else "延迟",
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        color = if (isMissed) Miss else SugarDeep
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(detail, fontSize = 13.sp, color = Mid)
+            val reasonLabel = DoseReason.of(rec?.reason)?.label
+            if (reasonLabel != null) {
+                Spacer(Modifier.height(5.dp))
+                Text("原因 · $reasonLabel", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun EditSheet(
+    date: LocalDate,
+    minDate: LocalDate,
+    maxDate: LocalDate,
+    rec: DoseRecord?,
+    onMove: (LocalDate) -> Unit,
+    onApply: (String, String?) -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var pick by remember(date, rec) { mutableStateOf(rec?.status ?: "MISSED") }
+    var reason by remember(date, rec) { mutableStateOf(rec?.reason) }
+    val options = listOf("TAKEN" to "按时吃了", "LATE" to "晚吃了", "MISSED" to "漏服")
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = date > minDate) { onMove(date.minusDays(1)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "‹", fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                        color = if (date > minDate) Ink else Color(0x221D1D1A)
+                    )
+                }
+                Text(
+                    "${date.monthValue} 月 ${date.dayOfMonth} 日 · 周${WEEK[date.dayOfWeek.value % 7]}",
+                    modifier = Modifier.weight(1f),
+                    fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink,
+                    textAlign = TextAlign.Center
+                )
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = date < maxDate) { onMove(date.plusDays(1)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "›", fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                        color = if (date < maxDate) Ink else Color(0x221D1D1A)
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "补记不扣分。它只是让数据更接近真实。",
+                modifier = Modifier.fillMaxWidth(),
+                fontSize = 12.sp, color = Mid, textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "可补 ${minDate.monthValue} 月 ${minDate.dayOfMonth} 日 至今",
+                modifier = Modifier.fillMaxWidth(),
+                fontSize = 11.sp, color = Color(0x991D1D1A), textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                options.forEach { (value, label) ->
+                    val selected = pick == value
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) Ink else Color(0x0F1D1D1A))
+                            .clickable { pick = value }
+                            .padding(vertical = 11.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                            color = if (selected) Color(0xFFF2F3EC) else Ink
+                        )
+                    }
+                }
+            }
+            // 原因只在漏服 / 延迟时问，按时不存原因；再点一次取消，可以不填
+            if (pick != "TAKEN") {
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    "原因 · 可不填",
+                    fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.2.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DoseReason.entries.forEach { r ->
+                        val on = reason == r.code
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (on) SugarDeep else Color(0x0F1D1D1A))
+                                .clickable { reason = if (on) null else r.code }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                r.label,
+                                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                color = if (on) Color(0xFFF7F1E6) else Ink
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Ink)
+                    .clickable { onApply(pick, if (pick == "TAKEN") null else reason) }
+                    .padding(vertical = 13.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("记上", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
+            }
+            if (rec != null) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "清除这条记录",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onDelete)
+                        .padding(vertical = 8.dp),
+                    fontSize = 13.sp, color = Miss, textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SheetHandle() {
+    Box(
+        Modifier
+            .padding(top = 10.dp, bottom = 4.dp)
+            .width(32.dp)
+            .height(4.dp)
+            .clip(CircleShape)
+            .background(Color(0x221D1D1A))
+    )
+}
+
+@Composable
+private fun Cell(day: Int, status: DStatus?, isToday: Boolean, todayTimeLabel: String, onTap: () -> Unit) {
+    val shape = RoundedCornerShape(if (isToday) 10.dp else 8.dp)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .clip(shape)
+            .background(if (isToday) TodayFill else Foil)
+            .border(
+                width = 1.dp,
+                color = if (isToday) Green.copy(alpha = 0.35f) else Color(0x0F1D1D1A),
+                shape = shape
+            )
+            .clickable(enabled = isToday, onClick = onTap),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            "$day",
+            modifier = Modifier.align(Alignment.TopStart).padding(start = 6.dp, top = 5.dp),
+            fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0x851D1D1A)
+        )
+        if (!isToday) {
+            when (status) {
+                DStatus.Missed -> MissMark(22.dp)
+                DStatus.Taken, DStatus.Late -> Stamp(22.dp)
+                else -> Unit
+            }
+            if (status == DStatus.Late) {
+                Text(
+                    "晚", modifier = Modifier.align(Alignment.BottomEnd).padding(end = 5.dp, bottom = 4.dp),
+                    fontSize = 8.5.sp, fontWeight = FontWeight.Bold, color = SugarDeep
+                )
+            }
+        }
+        if (isToday) {
+            Column(
+                Modifier.align(Alignment.Center).padding(top = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (status == DStatus.Taken || status == DStatus.Late) {
+                    Stamp(22.dp)
+                } else {
+                    Box(
+                        Modifier
+                            .width(34.dp)
+                            .height(17.dp)
+                            .clip(CircleShape)
+                            .background(Brush.verticalGradient(listOf(Color(0xFFC97A49), Sugar, SugarDeep)))
+                    )
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    todayTimeLabel,
+                    fontSize = 9.sp, fontWeight = FontWeight.Bold, color = SugarDeep
+                )
+            }
+        }
+    }
+}
+
+// 已服：豆绿圆环 + 对勾，微斜像手盖的章
+@Composable
+private fun Stamp(size: Dp) {
+    Box(
+        Modifier
+            .size(size)
+            .rotate(-8f)
+            .border(2.dp, Green.copy(alpha = 0.9f), CircleShape)
+    ) {
+        Canvas(Modifier.fillMaxSize().padding(size * 0.24f)) {
+            val stroke = 1.9.dp.toPx()
+            drawLine(
+                Green, Offset(this.size.width * 0.02f, this.size.height * 0.52f),
+                Offset(this.size.width * 0.38f, this.size.height * 0.90f),
+                stroke, StrokeCap.Round
+            )
+            drawLine(
+                Green, Offset(this.size.width * 0.38f, this.size.height * 0.90f),
+                Offset(this.size.width * 0.98f, this.size.height * 0.10f),
+                stroke, StrokeCap.Round
+            )
+        }
+    }
+}
+
+// 漏服：红色叉
+@Composable
+private fun MissMark(size: Dp) {
+    Canvas(Modifier.size(size)) {
+        val stroke = 2.dp.toPx()
+        drawLine(
+            Miss.copy(alpha = 0.85f), Offset(this.size.width * 0.06f, this.size.height * 0.06f),
+            Offset(this.size.width * 0.94f, this.size.height * 0.94f),
+            stroke, StrokeCap.Round
+        )
+        drawLine(
+            Miss.copy(alpha = 0.85f), Offset(this.size.width * 0.94f, this.size.height * 0.06f),
+            Offset(this.size.width * 0.06f, this.size.height * 0.94f),
+            stroke, StrokeCap.Round
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MinePage(
+    today: LocalDate,
+    dao: DoseDao,
+    scope: CoroutineScope,
+    onImported: () -> Unit,
+) {
+    val context = LocalContext.current
+    var toast by remember { mutableStateOf<String?>(null) }
+    var showExport by remember { mutableStateOf(false) }
+    var importRaw by remember { mutableStateOf<String?>(null) }
+    var importHint by remember { mutableStateOf("") }
+    var pendingBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var showReminder by remember { mutableStateOf(false) }
+    var showSetup by remember { mutableStateOf(false) }
+    var showLockSheet by remember { mutableStateOf(false) }
+    var lockTick by remember { mutableStateOf(0) }
+    var notifyVersion by remember { mutableStateOf(0) }
+    val count by remember { dao.observeCount() }.collectAsState(initial = 0)
+    val notifTitle = remember(notifyVersion) { Reminder.title(context) }
+    val notifContent = remember(notifyVersion) { Reminder.content(context) }
+    val planText = remember(notifyVersion) { Meta.planText(context) }
+    val nextText = remember(notifyVersion) { Reminder.nextText(context) }
+    val resumeTick = rememberResumeTick()
+    val exactOn = remember(resumeTick) { exactAlarmOk(context) }
+    val batteryOn = remember(resumeTick) { batteryOk(context) }
+    val lockOn = remember(resumeTick, lockTick) { AppLock.enabled(context) }
+    val setupHint = when {
+        !exactOn && !batteryOn -> "精确闹钟和电池优化没开，可能晚到"
+        !exactOn -> "精确闹钟没开，可能晚几分钟"
+        !batteryOn -> "电池优化没关，后台可能压住提醒"
+        else -> "都已放行，提醒会更准"
+    }
+
+    LaunchedEffect(toast) {
+        if (toast != null) {
+            delay(3500)
+            toast = null
+        }
+    }
+
+    // 导出：先在后台加密，再弹系统的「保存到」选择器
+    val createLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val bytes = pendingBytes
+        pendingBytes = null
+        if (uri != null && bytes != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val out = context.contentResolver.openOutputStream(uri) ?: error("no stream")
+                        out.use { it.write(bytes) }
+                    }.isSuccess
+                }
+                toast = if (ok) "备份已导出" else "没写成功，换个位置再试一次。"
+            }
+        }
+    }
+
+    // 导入：先读文件、只看明文头里的提示，密码在弹层里输
+    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                    }.getOrNull()
+                }
+                val hint = text?.let { Backup.hint(it) }
+                when {
+                    text == null -> toast = "读不到这个文件。"
+                    hint == null -> toast = "这不是糖来了的备份。"
+                    else -> {
+                        importRaw = text
+                        importHint = hint
+                    }
+                }
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.padding(horizontal = 22.dp).padding(top = 14.dp)) {
+                Text("我的", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 2.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("只在这台手机里", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Ink)
+            }
+
+            Column(
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(top = 14.dp)
+            ) {
+                // 我的方案
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Column {
+                        Text("我的方案", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp)
+                        Spacer(Modifier.height(9.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .width(30.dp)
+                                    .height(15.dp)
+                                    .clip(CircleShape)
+                                    .background(Brush.verticalGradient(listOf(Color(0xFFC97A49), Sugar, SugarDeep)))
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("替拉依", fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
+                                Spacer(Modifier.height(1.dp))
+                                Text(
+                                    "替诺福韦 + 拉米夫定 + 依非韦伦 · 每晚 $planText · 3 片",
+                                    fontSize = 12.sp, color = Mid
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 提醒卡：每天按设定时间一次，时间和文字都可改
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Column {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("提醒", modifier = Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Black, color = Ink)
+                            Text(
+                                "每天 $planText",
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        TimePickerDialog(
+                                            context,
+                                            { _, h, m ->
+                                                Meta.setPlanMinute(context, h * 60 + m)
+                                                Reminder.schedule(context)
+                                                notifyVersion++
+                                            },
+                                            Meta.planMinute(context) / 60,
+                                            Meta.planMinute(context) % 60,
+                                            true
+                                        ).show()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Ink
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text("下次提醒 · $nextText", fontSize = 11.sp, color = Mid)
+                        Spacer(Modifier.height(6.dp))
+                        Text("「$notifTitle」", fontSize = 13.sp, color = Ink)
+                        Spacer(Modifier.height(2.dp))
+                        Text("「$notifContent」", fontSize = 12.sp, color = Mid)
+                        Spacer(Modifier.height(11.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(9.dp))
+                                    .clickable { showReminder = true }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("改提醒文字", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(9.dp))
+                                    .clickable {
+                                        Reminder.post(context, today.toString())
+                                        toast = "已发一条测试提醒"
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("发一条测试", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { showSetup = true }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("准点与后台", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                                Spacer(Modifier.height(1.dp))
+                                Text(setupHint, fontSize = 11.sp, color = Mid)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "去设置",
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Ink
+                            )
+                        }
+                    }
+                }
+
+                // 备份卡：深底，与原型一致
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Column {
+                        Row(Modifier.fillMaxWidth()) {
+                            Text("备份", modifier = Modifier.weight(1f), fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
+                            Text("不含姓名与诊断", fontSize = 9.5.sp, color = Color(0x73F2F3EC))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "密码加密。换机时同一份文件就能恢复。\n密码丢了就解不开，提示帮你回忆。",
+                            fontSize = 11.sp, color = Color(0x99F2F3EC), lineHeight = 17.sp
+                        )
+                        Spacer(Modifier.height(11.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color(0xFFE9C9A8))
+                                    .clickable { showExport = true }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("导出备份", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF201A14))
+                            }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .border(1.dp, Color(0x4DF2F3EC), RoundedCornerShape(9.dp))
+                                    .clickable { openLauncher.launch(arrayOf("*/*")) }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("从备份恢复", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("$count 条记录 · 只在本机", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
+                    }
+                }
+
+                // 隐私与账号
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Column {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showLockSheet = true }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("应用锁", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    if (lockOn) "已开启 · 冷启动和离开 1 分钟后要解锁"
+                                    else "关 · 打开就锁，挡住借手机的手滑",
+                                    fontSize = 11.sp, color = Mid
+                                )
+                            }
+                            Text(if (lockOn) "已开" else "未开", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (lockOn) Green else Mid)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("上传与账号", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                                Spacer(Modifier.height(2.dp))
+                                Text("无账号 · 无云端 · 0 条上传", fontSize = 11.sp, color = Mid)
+                            }
+                            Text("0 B", fontSize = 11.sp, color = Mid)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "数据在本机加密存储。卸载即删除，请定期导出备份。",
+                            fontSize = 11.sp, color = Mid, lineHeight = 17.sp
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "U=U · 病载检测不到，就不会通过性行为传染。按时吃糖，是为了这件事。",
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    fontSize = 10.5.sp, color = Mid, lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+
+        if (toast != null) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 18.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Ink)
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(toast!!, fontSize = 11.5.sp, color = Color(0xFFF2F3EC))
+            }
+        }
+    }
+
+    if (showExport) {
+        ExportSheet(
+            onDismiss = { showExport = false },
+            onGenerate = { password, hint ->
+                scope.launch {
+                    val file = withContext(Dispatchers.IO) {
+                        Backup.encrypt(
+                            startDate = Meta.startDate(context).toString(),
+                            exportedAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")),
+                            records = dao.getAll(),
+                            hint = hint,
+                            password = password.toCharArray()
+                        )
+                    }
+                    pendingBytes = file.toByteArray(Charsets.UTF_8)
+                    showExport = false
+                    createLauncher.launch("tanglaile-$today.tlbak")
+                }
+            }
+        )
+    }
+
+    val raw = importRaw
+    if (raw != null) {
+        ImportSheet(
+            raw = raw,
+            hint = importHint,
+            onDismiss = { importRaw = null },
+            onImport = { payload ->
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        AppDb.get(context).withTransaction {
+                            dao.deleteAll()
+                            dao.insertAll(payload.records)
+                        }
+                    }
+                    val sd = runCatching { LocalDate.parse(payload.startDate) }.getOrNull()
+                        ?: payload.records.minOfOrNull { it.date }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                        ?: today
+                    Meta.setStartDate(context, sd)
+                    importRaw = null
+                    toast = "已导入 ${payload.records.size} 条记录"
+                    onImported()
+                }
+            }
+        )
+    }
+
+    if (showReminder) {
+        ReminderSheet(
+            initialTitle = notifTitle,
+            initialContent = notifContent,
+            onSave = { t, c ->
+                Reminder.setText(context, t, c)
+                notifyVersion++
+                showReminder = false
+                toast = "提醒文字已更新"
+            },
+            onDismiss = { showReminder = false }
+        )
+    }
+
+    if (showSetup) {
+        ReminderSetupSheet(onDismiss = { showSetup = false })
+    }
+
+    if (showLockSheet) {
+        LockSheet(
+            onDone = { msg ->
+                showLockSheet = false
+                lockTick++
+                toast = msg
+            },
+            onDismiss = { showLockSheet = false }
+        )
+    }
+}
+
+// 通知开了之后，这三项系统设置的常驻入口（门槛页只出现一次）
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReminderSetupSheet(onDismiss: () -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
+            Text("准点与后台", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "这三项是系统设置，不开也能用；开了，深夜的提醒才更稳。",
+                fontSize = 13.sp, color = Mid, lineHeight = 20.sp
+            )
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Column { SystemGateRows() }
+            }
+            Spacer(Modifier.height(18.dp))
+            InkButton("知道了") { onDismiss() }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExportSheet(
+    onDismiss: () -> Unit,
+    onGenerate: (password: String, hint: String) -> Unit,
+) {
+    var pw1 by remember { mutableStateOf("") }
+    var pw2 by remember { mutableStateOf("") }
+    var hint by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 30.dp)
+                .imePadding()
+        ) {
+            Text("导出备份", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text("密码丢了，这份备份就解不开。", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+            Spacer(Modifier.height(16.dp))
+            Field(pw1, "密码 · 至少 6 位，中文也行", { pw1 = it }, password = true)
+            Spacer(Modifier.height(10.dp))
+            Field(pw2, "再输一次", { pw2 = it }, password = true)
+            Spacer(Modifier.height(10.dp))
+            Field(hint, "提示 · 换机时会显示这句", { hint = it })
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "提示明文写在文件里，帮你回忆密码；别写药名或真名。",
+                fontSize = 11.sp, color = Mid
+            )
+            if (error != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(error!!, fontSize = 12.5.sp, color = Miss)
+            }
+            Spacer(Modifier.height(18.dp))
+            InkButton("生成备份") {
+                error = when {
+                    pw1.length < 6 -> "密码至少 6 位。"
+                    pw1 != pw2 -> "两次密码不一样。"
+                    hint.isBlank() -> "留一句提示，半年后的你会用得上。"
+                    else -> null
+                }
+                if (error == null) onGenerate(pw1, hint.trim())
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ImportSheet(
+    raw: String,
+    hint: String,
+    onDismiss: () -> Unit,
+    onImport: (Backup.Payload) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var pw by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf<Backup.Payload?>(null) }
+    val payload = confirm
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 30.dp)
+                .imePadding()
+        ) {
+            if (payload == null) {
+                Text("从备份恢复", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (hint.isBlank()) "这份备份没有写提示。" else "提示：$hint",
+                    fontSize = 13.sp, color = Mid
+                )
+                Spacer(Modifier.height(16.dp))
+                Field(pw, "备份密码", { pw = it }, password = true)
+                if (error != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(error!!, fontSize = 12.5.sp, color = Miss)
+                }
+                Spacer(Modifier.height(18.dp))
+                InkButton(if (busy) "解密中…" else "解密并查看", enabled = pw.isNotEmpty() && !busy) {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        val p = withContext(Dispatchers.IO) { Backup.decrypt(raw, pw.toCharArray()) }
+                        busy = false
+                        if (p == null) error = "密码不对，或者文件损坏了。" else confirm = p
+                    }
+                }
+            } else {
+                val from = payload.records.minOfOrNull { it.date }
+                val to = payload.records.maxOfOrNull { it.date }
+                Text("确认导入", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "这份备份有 ${payload.records.size} 条记录" +
+                        (if (from != null && to != null) "（$from 至 $to）" else "") +
+                        "。导入会覆盖本机现在的记录。",
+                    fontSize = 13.sp, color = Mid, lineHeight = 20.sp
+                )
+                Spacer(Modifier.height(20.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(10.dp))
+                            .clickable { onDismiss() }
+                            .padding(vertical = 13.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("取消", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Mid)
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Ink)
+                            .clickable { onImport(payload) }
+                            .padding(vertical = 13.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("覆盖导入", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReminderSheet(
+    initialTitle: String,
+    initialContent: String,
+    onSave: (String, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var t by remember { mutableStateOf(initialTitle) }
+    var c by remember { mutableStateOf(initialContent) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 30.dp)
+                .imePadding()
+        ) {
+            Text("提醒文字", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text("通知里只出现这两行；不带药名，也不出现 HIV。", fontSize = 13.sp, color = Mid)
+            Spacer(Modifier.height(16.dp))
+            Field(t, "标题", { t = it })
+            Spacer(Modifier.height(10.dp))
+            Field(c, "内容", { c = it })
+            if (error != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(error!!, fontSize = 12.5.sp, color = Miss)
+            }
+            Spacer(Modifier.height(18.dp))
+            InkButton("保存") {
+                error = when {
+                    t.isBlank() -> "标题不能空着。"
+                    c.isBlank() -> "内容不能空着。"
+                    else -> null
+                }
+                if (error == null) onSave(t.trim(), c.trim())
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Field(
+    value: String,
+    label: String,
+    onChange: (String) -> Unit,
+    password: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Text,
+) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label, fontSize = 13.sp) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        visualTransformation = if (password && !visible) PasswordVisualTransformation() else VisualTransformation.None,
+        trailingIcon = if (password) {
+            {
+                Text(
+                    if (visible) "隐藏" else "显示",
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { visible = !visible }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Mid
+                )
+            }
+        } else null,
+        modifier = Modifier.fillMaxWidth(),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = Ink,
+            unfocusedBorderColor = Color(0x331D1D1A),
+            focusedLabelColor = Mid,
+            unfocusedLabelColor = Mid,
+            cursorColor = Ink,
+            focusedTextColor = Ink,
+            unfocusedTextColor = Ink,
+            focusedContainerColor = Color.Transparent,
+            unfocusedContainerColor = Color.Transparent
+        )
+    )
+}
+
+@Composable
+internal fun InkButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (enabled) Ink else Ink.copy(alpha = 0.35f))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 13.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0))
+    }
+}
+
+@Composable
+private fun TabBar(selected: Int, onSelect: (Int) -> Unit) {
+    val tabs = listOf("今天", "记录", "体检", "分析", "我的")
+    Column(Modifier.fillMaxWidth().background(Bg).navigationBarsPadding()) {
+        Row(Modifier.fillMaxWidth().height(56.dp)) {
+            tabs.forEachIndexed { i, label ->
+                val active = i == selected
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clickable { onSelect(i) },
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        label,
+                        fontSize = 14.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) Ink else Color(0xAD1D1D1A)
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Box(Modifier.width(16.dp).height(2.dp).background(if (active) Sugar else Color.Transparent))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,22 @@
+# Android 构建产物与本地配置
+app-android/build/
+app-android/app/build/
+app-android/.gradle/
+app-android/.kotlin/
+app-android/local.properties
+*.apk
+*.aab
+*.hprof
+
+# IDE
+.idea/
+*.iml
+
+# 杂项
+*.log
+.DS_Store
+Thumbs.db
+
+# AOCI agent host integration (machine-bound; do not commit)
+.mcp.json
+.mcp.json.backup.*
