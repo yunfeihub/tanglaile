@@ -5,34 +5,38 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 import java.time.LocalDate
 
-// 统计口径的红线：安装前、今天未打卡不进分母；漏服由无记录派生；延迟算吃到
+// 统计口径的红线：安装前、今天未打卡不进分母；漏服由无记录派生；延迟算吃到；一天多剂按剂算
 class DoseStatsTest {
 
     private val today = LocalDate.of(2026, 11, 10)
     private val start = LocalDate.of(2026, 11, 1)
+    private val one: (LocalDate) -> Int = { 1 }
+    private val two: (LocalDate) -> Int = { 2 }
 
-    private fun rec(date: LocalDate, status: String) =
-        date to DoseRecord(date.toString(), status, null)
+    private fun rec(date: LocalDate, status: String, slot: Int = 0, minute: Int? = null, reason: String? = null) =
+        DoseRecord(date.toString(), slot, status, minute, reason)
+
+    private fun day(date: LocalDate, vararg recs: DoseRecord) = date to recs.toList()
 
     @Test
     fun missedIsDerivedOnlyBetweenStartAndToday() {
         assertEquals(DStatus.Missed, statusFor(null, start, today, start))
         assertNull("安装前不算漏服", statusFor(null, start.minusDays(1), today, start))
         assertNull("今天还没过完，不派生漏服", statusFor(null, today, today, start))
-        assertEquals(DStatus.Taken, statusFor(DoseRecord(start.toString(), "TAKEN", 1320), start, today, start))
+        assertEquals(DStatus.Taken, statusFor(rec(start, "TAKEN", minute = 1320), start, today, start))
     }
 
     @Test
     fun countPeriodCountsOnlyKnownDays() {
         val recMap = mapOf(
-            rec(LocalDate.of(2026, 11, 1), "TAKEN"),
-            rec(LocalDate.of(2026, 11, 2), "LATE"),
-            rec(LocalDate.of(2026, 11, 3), "MISSED"),
-            rec(LocalDate.of(2026, 11, 4), "TAKEN"),
+            day(LocalDate.of(2026, 11, 1), rec(LocalDate.of(2026, 11, 1), "TAKEN")),
+            day(LocalDate.of(2026, 11, 2), rec(LocalDate.of(2026, 11, 2), "LATE")),
+            day(LocalDate.of(2026, 11, 3), rec(LocalDate.of(2026, 11, 3), "MISSED")),
+            day(LocalDate.of(2026, 11, 4), rec(LocalDate.of(2026, 11, 4), "TAKEN")),
         )
         // 窗口从安装前两天开始：那两天无记录也不进分母
-        val s = countPeriod(recMap, LocalDate.of(2026, 10, 30), LocalDate.of(2026, 11, 9), today, start)
-        assertEquals(9, s.days)
+        val s = countPeriod(recMap, LocalDate.of(2026, 10, 30), LocalDate.of(2026, 11, 9), today, start, one)
+        assertEquals(9, s.due)
         assertEquals(2, s.onTime)
         assertEquals(1, s.late)
         assertEquals(6, s.missed) // 11-03 显式漏服 + 11-05..11-09 派生漏服
@@ -43,8 +47,8 @@ class DoseStatsTest {
 
     @Test
     fun emptyRangeIsZero() {
-        val s = countPeriod(emptyMap(), today, today.minusDays(1), today, start)
-        assertEquals(0, s.days)
+        val s = countPeriod(emptyMap(), today, today.minusDays(1), today, start, one)
+        assertEquals(0, s.due)
         assertNull(s.from)
         assertNull(s.to)
     }
@@ -65,34 +69,76 @@ class DoseStatsTest {
     @Test
     fun reasonsCountMissedAndLateOnly() {
         val recMap = mapOf(
-            rec(LocalDate.of(2026, 11, 1), "TAKEN"),
-            LocalDate.of(2026, 11, 2) to DoseRecord("2026-11-02", "LATE", null, DoseReason.FORGOT.code),
-            LocalDate.of(2026, 11, 3) to DoseRecord("2026-11-03", "MISSED", null, DoseReason.FORGOT.code),
-            LocalDate.of(2026, 11, 4) to DoseRecord("2026-11-04", "MISSED", null, DoseReason.NO_PILLS.code),
+            day(LocalDate.of(2026, 11, 1), rec(LocalDate.of(2026, 11, 1), "TAKEN")),
+            day(LocalDate.of(2026, 11, 2), rec(LocalDate.of(2026, 11, 2), "LATE", reason = DoseReason.FORGOT.code)),
+            day(LocalDate.of(2026, 11, 3), rec(LocalDate.of(2026, 11, 3), "MISSED", reason = DoseReason.FORGOT.code)),
+            day(LocalDate.of(2026, 11, 4), rec(LocalDate.of(2026, 11, 4), "MISSED", reason = DoseReason.NO_PILLS.code)),
             // 11-05 派生漏服，没填原因;11-06 按时,不算
-            rec(LocalDate.of(2026, 11, 6), "TAKEN"),
+            day(LocalDate.of(2026, 11, 6), rec(LocalDate.of(2026, 11, 6), "TAKEN")),
         )
-        val r = reasonCounts(recMap, start, LocalDate.of(2026, 11, 9), today, start)
+        val r = reasonCounts(recMap, start, LocalDate.of(2026, 11, 9), today, start, one)
         assertEquals(2, r[DoseReason.FORGOT])
         assertEquals(1, r[DoseReason.NO_PILLS])
         assertEquals(4, r[null]) // 11-05 + 11-07..11-09 派生漏服
         assertEquals(7, r.values.sum()) // 11-02..11-05 与 11-07..11-09
-        assertEquals(emptyMap<DoseReason?, Int>(), reasonCounts(emptyMap(), today, today.minusDays(1), today, start))
+        assertEquals(emptyMap<DoseReason?, Int>(), reasonCounts(emptyMap(), today, today.minusDays(1), today, start, one))
     }
 
     @Test
     fun longestStreakBreaksOnMiss() {
         val recMap = mapOf(
-            rec(LocalDate.of(2026, 11, 1), "TAKEN"),
-            rec(LocalDate.of(2026, 11, 2), "LATE"),
-            rec(LocalDate.of(2026, 11, 3), "MISSED"),
-            rec(LocalDate.of(2026, 11, 4), "TAKEN"),
-            rec(LocalDate.of(2026, 11, 5), "TAKEN"),
-            rec(LocalDate.of(2026, 11, 6), "TAKEN"),
+            day(LocalDate.of(2026, 11, 1), rec(LocalDate.of(2026, 11, 1), "TAKEN")),
+            day(LocalDate.of(2026, 11, 2), rec(LocalDate.of(2026, 11, 2), "LATE")),
+            day(LocalDate.of(2026, 11, 3), rec(LocalDate.of(2026, 11, 3), "MISSED")),
+            day(LocalDate.of(2026, 11, 4), rec(LocalDate.of(2026, 11, 4), "TAKEN")),
+            day(LocalDate.of(2026, 11, 5), rec(LocalDate.of(2026, 11, 5), "TAKEN")),
+            day(LocalDate.of(2026, 11, 6), rec(LocalDate.of(2026, 11, 6), "TAKEN")),
         )
-        val s = longestStreak(recMap, start, LocalDate.of(2026, 11, 6), today, start)
+        val s = longestStreak(recMap, start, LocalDate.of(2026, 11, 6), today, start, one)
         assertEquals(3, s.days)
         assertEquals(LocalDate.of(2026, 11, 4), s.start)
         assertEquals(LocalDate.of(2026, 11, 6), s.end)
+    }
+
+    @Test
+    fun twoDosesCountEachDoseAndPartialDayIsNotStreak() {
+        val d1 = LocalDate.of(2026, 11, 1)
+        val d2 = LocalDate.of(2026, 11, 2)
+        val recMap = mapOf(
+            day(d1, rec(d1, "TAKEN", 0, 480), rec(d1, "TAKEN", 1, 1320)),
+            // 第二天只吃了下午那剂：整天不算连续，漏的那一剂进分母
+            day(d2, rec(d2, "TAKEN", 1, 1330)),
+        )
+        val s = countPeriod(recMap, d1, d2, today, start, two)
+        assertEquals(4, s.due)
+        assertEquals(3, s.onTime)
+        assertEquals(1, s.missed)
+        assertEquals(DayState.Partial, dayStateFor(recMap[d2].orEmpty(), 2, d2, today, start))
+        assertEquals(DayState.Taken, dayStateFor(recMap[d1].orEmpty(), 2, d1, today, start))
+        val streak = longestStreak(recMap, d1, d2, today, start, two)
+        assertEquals(1, streak.days)
+        assertEquals(d1, streak.start)
+    }
+
+    @Test
+    fun todayPartialIsNotMissedYet() {
+        val recMap = mapOf(day(today, rec(today, "TAKEN", 0, 480)))
+        assertEquals(DayState.Partial, dayStateFor(recMap[today].orEmpty(), 2, today, today, start))
+        // 今天一剂都没打卡：不显示漏服，还是空白格
+        assertNull(dayStateFor(emptyList(), 2, today, today, start))
+    }
+
+    @Test
+    fun planChangeIsNotRetroactive() {
+        val regimens = listOf(
+            Regimen("2026-11-01", "替拉依", 3, "480"),
+            Regimen("2026-11-05", "替拉依", 3, "480,1320"),
+        )
+        val due = dueCounter(regimens, 22 * 60)
+        assertEquals(1, due(LocalDate.of(2026, 11, 4)))
+        assertEquals(2, due(LocalDate.of(2026, 11, 5)))
+        assertEquals(2, due(LocalDate.of(2026, 11, 20)))
+        // 第一版生效日之前：用第一版，不凭空多出历史剂次
+        assertEquals("上午 08:00", planAt(regimens, LocalDate.of(2026, 10, 20), 22 * 60).label(0))
     }
 }

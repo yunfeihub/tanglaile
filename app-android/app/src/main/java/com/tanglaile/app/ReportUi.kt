@@ -43,9 +43,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.tanglaile.app.data.DStatus
+import com.tanglaile.app.data.DayState
+import com.tanglaile.app.data.Regimen
+import com.tanglaile.app.data.dueCounter
+import com.tanglaile.app.data.planAt
 import com.tanglaile.app.data.DoseDao
-import com.tanglaile.app.data.Meta
 import com.tanglaile.app.data.ReportData
 import com.tanglaile.app.data.buildReport
 import com.tanglaile.app.data.formatRate
@@ -66,6 +68,8 @@ internal fun ReportPage(
     today: LocalDate,
     startDate: LocalDate,
     dao: DoseDao,
+    regimens: List<Regimen>,
+    fallbackMinute: Int,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -76,10 +80,13 @@ internal fun ReportPage(
     val records by remember(today) {
         dao.observeRange(today.minusDays(89).toString(), today.toString())
     }.collectAsState(initial = emptyList())
-    val recMap = remember(records) { records.associateBy { LocalDate.parse(it.date) } }
-    val planText = remember { Meta.planText(context) }
-    val data = remember(recMap, span, startDate, planText) {
-        buildReport(recMap, today, startDate, span, planText)
+    val recMap = remember(records) { records.groupBy { LocalDate.parse(it.date) } }
+    val due = remember(regimens, fallbackMinute) { dueCounter(regimens, fallbackMinute) }
+    val planText = remember(regimens, fallbackMinute) {
+        planAt(regimens, today, fallbackMinute).times.joinToString(" / ") { "%02d:%02d".format(it / 60, it % 60) }
+    }
+    val data = remember(recMap, span, startDate, planText, due) {
+        buildReport(recMap, today, startDate, span, planText, due)
     }
     val doc = remember(data) { ReportDoc.draw(data) }
     val docName = "服药记录-$today"
@@ -169,8 +176,8 @@ internal fun ReportPage(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (data.stats.days == 0) "${data.from.format(R_DATE_FMT)} 起 · 还没有可算的日子"
-                    else "${data.from.format(R_DATE_FMT)} — ${data.to.format(R_DATE_FMT)} · ${data.stats.days} 个可算日",
+                    if (data.stats.due == 0) "${data.from.format(R_DATE_FMT)} 起 · 还没有可算的剂次"
+                    else "${data.from.format(R_DATE_FMT)} — ${data.to.format(R_DATE_FMT)} · ${data.stats.due} 剂可算",
                     fontSize = 12.sp, color = Mid
                 )
                 Spacer(Modifier.height(12.dp))
@@ -182,7 +189,7 @@ internal fun ReportPage(
                     )
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.padding(bottom = 6.dp)) {
-                        Text("按时服药 · 占可算日", fontSize = 12.sp, color = Mid)
+                        Text("按时服药 · 占可算剂次", fontSize = 12.sp, color = Mid)
                         Text(
                             when {
                                 rate == null -> "还没有可算的日子"
@@ -208,7 +215,7 @@ internal fun ReportPage(
                 StatCell("按时", data.stats.onTime, Green, Modifier.weight(1f))
                 StatCell("延迟", data.stats.late, SugarDeep, Modifier.weight(1f))
                 StatCell("漏服", data.stats.missed, Miss, Modifier.weight(1f))
-                StatCell("应服", data.stats.days, Ink, Modifier.weight(1f))
+                StatCell("应服", data.stats.due, Ink, Modifier.weight(1f))
             }
 
             Spacer(Modifier.height(10.dp))
@@ -244,7 +251,7 @@ internal fun ReportPage(
                         )
                     }
                     Spacer(Modifier.height(12.dp))
-                    Text("漏服 ${data.missedDates.size} 天", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
+                    Text("有漏的 ${data.missedDates.size} 天", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
                     Spacer(Modifier.height(3.dp))
                     Text(
                         if (data.missedDates.isEmpty()) "这段时间没有漏服记录。"
@@ -372,10 +379,11 @@ private fun StatCell(label: String, value: Int, color: Color, modifier: Modifier
     }
 }
 
-private fun stripColor(st: DStatus?): Color = when (st) {
-    DStatus.Taken -> Green
-    DStatus.Late -> SugarDeep
-    DStatus.Missed -> Miss.copy(alpha = 0.22f)
+private fun stripColor(st: DayState?): Color = when (st) {
+    DayState.Taken -> Green
+    DayState.Late -> SugarDeep
+    DayState.Partial -> Sugar.copy(alpha = 0.30f)
+    DayState.Missed -> Miss.copy(alpha = 0.22f)
     null -> Color(0x0F1D1D1A)
 }
 
@@ -408,8 +416,8 @@ internal object ReportDoc {
         drawText(c, p, "近 ${data.spanDays} 天服药依从报告", M, 205f, 52f, ink, SANS_BLACK)
         drawText(
             c, p,
-            if (data.stats.days == 0) "${data.from.format(R_DATE_FMT)} 起 · 还没有可算的日子"
-            else "${data.from.format(R_DATE_FMT)} — ${data.to.format(R_DATE_FMT)} · ${data.stats.days} 个可算日",
+            if (data.stats.due == 0) "${data.from.format(R_DATE_FMT)} 起 · 还没有可算的剂次"
+            else "${data.from.format(R_DATE_FMT)} — ${data.to.format(R_DATE_FMT)} · ${data.stats.due} 剂可算",
             M, 250f, 24f, mid, SANS
         )
         hairline(c, 292f)
@@ -418,7 +426,7 @@ internal object ReportDoc {
         val rateStr = formatRate(data.rate)
         val rateW = drawText(c, p, rateStr, M, 425f, 130f, ink, SANS_BLACK)
         drawText(c, p, "%", M + rateW + 10f, 425f, 54f, ink, SANS_BLACK)
-        drawText(c, p, "按时服药 / 应服天数", W - M, 350f, 22f, mid, SANS, Paint.Align.RIGHT)
+        drawText(c, p, "按时服药 / 应服剂次", W - M, 350f, 22f, mid, SANS, Paint.Align.RIGHT)
         drawText(
             c, p,
             when {
@@ -440,7 +448,7 @@ internal object ReportDoc {
             "按时" to data.stats.onTime,
             "延迟" to data.stats.late,
             "漏服" to data.stats.missed,
-            "应服" to data.stats.days,
+            "应服" to data.stats.due,
         )
         val colW = (W - 2 * M) / 4f
         cells.forEachIndexed { i, (label, value) ->
@@ -481,26 +489,31 @@ internal object ReportDoc {
                 val y = gridY + r * 56f
                 val st = data.days[idx]
                 val fill = when (st) {
-                    DStatus.Taken -> green
-                    DStatus.Late -> sugar
-                    DStatus.Missed -> 0x33A6473B
+                    DayState.Taken -> green
+                    DayState.Late -> sugar
+                    DayState.Partial -> 0x33AD5A22
+                    DayState.Missed -> 0x33A6473B
                     null -> 0x0F1D1D1A
                 }
                 val fp = Paint(Paint.ANTI_ALIAS_FLAG)
                 fp.color = fill
                 c.drawRoundRect(RectF(x, y, x + cellW, y + cellH), 8f, 8f, fp)
-                val onDark = st == DStatus.Taken || st == DStatus.Late
+                val onDark = st == DayState.Taken || st == DayState.Late
                 drawText(
                     c, p, "${data.from.plusDays(idx.toLong()).dayOfMonth}",
                     x + 7f, y + 20f, 16f, if (onDark) 0xFFF4F5F0.toInt() else ink, SANS
                 )
                 when (st) {
-                    DStatus.Taken -> checkMark(c, x + cellW - 16f, y + cellH - 16f, 15f, 0xFFF4F5F0.toInt())
-                    DStatus.Late -> drawText(
+                    DayState.Taken -> checkMark(c, x + cellW - 16f, y + cellH - 16f, 15f, 0xFFF4F5F0.toInt())
+                    DayState.Late -> drawText(
                         c, p, "晚", x + cellW - 6f, y + cellH - 9f, 15f,
                         0xFFF4F5F0.toInt(), SANS_BOLD, Paint.Align.RIGHT
                     )
-                    DStatus.Missed -> crossMark(c, x + cellW - 16f, y + cellH - 16f, 12f, miss)
+                    DayState.Partial -> drawText(
+                        c, p, "½", x + cellW - 6f, y + cellH - 9f, 16f,
+                        sugar, SANS_BOLD, Paint.Align.RIGHT
+                    )
+                    DayState.Missed -> crossMark(c, x + cellW - 16f, y + cellH - 16f, 12f, miss)
                     null -> Unit
                 }
             }
@@ -509,14 +522,15 @@ internal object ReportDoc {
         // 图例
         val legendY = gridY + rows * 56f + 34f
         var lx = M
-        lx = legendItem(c, p, lx, legendY, green, "已服", DStatus.Taken)
-        lx = legendItem(c, p, lx, legendY, sugar, "延迟", DStatus.Late)
-        lx = legendItem(c, p, lx, legendY, 0x33A6473B, "漏服", DStatus.Missed)
+        lx = legendItem(c, p, lx, legendY, green, "已服", DayState.Taken)
+        lx = legendItem(c, p, lx, legendY, sugar, "延迟", DayState.Late)
+        lx = legendItem(c, p, lx, legendY, 0x33AD5A22, "部分", DayState.Partial)
+        lx = legendItem(c, p, lx, legendY, 0x33A6473B, "漏服", DayState.Missed)
         legendItem(c, p, lx, legendY, 0x0F1D1D1A, "无记录", null)
 
-        // 漏服日期
+        // 漏服日期（有部分剂次没吃的那天也算）
         val infoY = legendY + 56f
-        drawText(c, p, "漏服记录", M, infoY, 24f, mid, SANS_BOLD)
+        drawText(c, p, "有漏的日期", M, infoY, 24f, mid, SANS_BOLD)
         val contentEnd = if (data.missedDates.isEmpty()) {
             drawText(c, p, "这段时间没有漏服记录。", M, infoY + 40f, 24f, ink, SANS)
             infoY + 40f
@@ -537,7 +551,7 @@ internal object ReportDoc {
         var fy = footerY + 76f
         fy = drawWrapped(
             c, p,
-            "漏服 = 当天没有记录；延迟 = 打卡超出计划时间前后 2 小时，仍计为已服。",
+            "漏服 = 当天应服的剂次没有记录；延迟 = 打卡超出该剂计划时间前后 2 小时，仍计为已服。",
             M, fy, W - 2 * M, 21f, mid, SANS, 30f
         )
         drawWrapped(
@@ -632,16 +646,17 @@ internal object ReportDoc {
 
     private fun legendItem(
         c: Canvas, p: Paint, x: Float, y: Float,
-        fill: Int, label: String, mark: DStatus?,
+        fill: Int, label: String, mark: DayState?,
     ): Float {
         val box = RectF(x, y - 18f, x + 32f, y + 4f)
         val fp = Paint(Paint.ANTI_ALIAS_FLAG)
         fp.color = fill
         c.drawRoundRect(box, 6f, 6f, fp)
         when (mark) {
-            DStatus.Taken -> checkMark(c, x + 16f, y - 7f, 14f, 0xFFF4F5F0.toInt())
-            DStatus.Late -> drawText(c, p, "晚", x + 26f, y - 1f, 14f, 0xFFF4F5F0.toInt(), SANS_BOLD, Paint.Align.RIGHT)
-            DStatus.Missed -> crossMark(c, x + 16f, y - 7f, 11f, Miss.toArgb())
+            DayState.Taken -> checkMark(c, x + 16f, y - 7f, 14f, 0xFFF4F5F0.toInt())
+            DayState.Late -> drawText(c, p, "晚", x + 26f, y - 1f, 14f, 0xFFF4F5F0.toInt(), SANS_BOLD, Paint.Align.RIGHT)
+            DayState.Partial -> drawText(c, p, "½", x + 26f, y - 1f, 14f, SugarDeep.toArgb(), SANS_BOLD, Paint.Align.RIGHT)
+            DayState.Missed -> crossMark(c, x + 16f, y - 7f, 11f, Miss.toArgb())
             null -> Unit
         }
         return x + 40f + drawText(c, p, label, x + 40f, y, 20f, Mid.toArgb(), SANS) + 40f

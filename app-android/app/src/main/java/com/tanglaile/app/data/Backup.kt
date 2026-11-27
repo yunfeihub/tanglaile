@@ -18,7 +18,11 @@ object Backup {
     private const val ITERATIONS = 200_000
     private const val KEY_BITS = 256
 
-    data class Payload(val startDate: String, val records: List<DoseRecord>)
+    data class Payload(
+        val startDate: String,
+        val records: List<DoseRecord>,
+        val regimens: List<Regimen> = emptyList(),
+    )
 
     // 只读明文头里的提示；不是糖来了的备份则返回 null
     fun hint(file: String): String? = try {
@@ -32,13 +36,14 @@ object Backup {
         startDate: String,
         exportedAt: String,
         records: List<DoseRecord>,
+        regimens: List<Regimen>,
         hint: String,
         password: CharArray
     ): String {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val payload = JSONObject()
-            .put("version", 1)
+            .put("version", 2)
             .put("startDate", startDate)
             .put("exportedAt", exportedAt)
             .put("records", JSONArray().apply {
@@ -46,9 +51,21 @@ object Backup {
                     put(
                         JSONObject()
                             .put("date", r.date)
+                            .put("slot", r.slot)
                             .put("status", r.status)
                             .put("minute", r.takenMinuteOfDay ?: JSONObject.NULL)
                             .put("reason", r.reason ?: JSONObject.NULL)
+                    )
+                }
+            })
+            .put("regimens", JSONArray().apply {
+                regimens.forEach { r ->
+                    put(
+                        JSONObject()
+                            .put("effectiveFrom", r.effectiveFrom)
+                            .put("drugName", r.drugName)
+                            .put("pills", r.pills)
+                            .put("slotTimes", r.slotTimes)
                     )
                 }
             })
@@ -94,6 +111,8 @@ object Backup {
                     add(
                         DoseRecord(
                             date = r.getString("date"),
+                            // 旧备份（v1）一天一剂：读成第 1 剂
+                            slot = r.optInt("slot", 0),
                             status = r.optString("status", "TAKEN"),
                             takenMinuteOfDay = if (r.has("minute") && !r.isNull("minute")) r.getInt("minute") else null,
                             // 旧备份没有 reason 字段：读成空，不替用户补
@@ -102,7 +121,21 @@ object Backup {
                     )
                 }
             }
-            Payload(p.optString("startDate"), records)
+            val regs = p.optJSONArray("regimens") ?: JSONArray()
+            val regimens = buildList {
+                for (i in 0 until regs.length()) {
+                    val r = regs.getJSONObject(i)
+                    add(
+                        Regimen(
+                            effectiveFrom = r.getString("effectiveFrom"),
+                            drugName = r.optString("drugName", "替拉依"),
+                            pills = r.optInt("pills", 3),
+                            slotTimes = r.optString("slotTimes", (22 * 60).toString()),
+                        )
+                    )
+                }
+            }
+            Payload(p.optString("startDate"), records, regimens)
         }
     } catch (e: Exception) {
         null

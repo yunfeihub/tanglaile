@@ -101,23 +101,35 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.room.withTransaction
 import com.tanglaile.app.data.AppDb
 import com.tanglaile.app.data.AppLock
 import com.tanglaile.app.data.Backup
 import com.tanglaile.app.data.CheckupMeta
 import com.tanglaile.app.data.DStatus
+import com.tanglaile.app.data.DayState
 import com.tanglaile.app.data.DoseDao
 import com.tanglaile.app.data.DoseReason
 import com.tanglaile.app.data.DoseRecord
 import com.tanglaile.app.data.Meta
 import com.tanglaile.app.data.PeriodStats
+import com.tanglaile.app.data.Plan
+import com.tanglaile.app.data.Regimen
+import com.tanglaile.app.data.RegimenDao
 import com.tanglaile.app.data.Streak
 import com.tanglaile.app.data.checkedIn
 import com.tanglaile.app.data.countPeriod
+import com.tanglaile.app.data.dayStateFor
+import com.tanglaile.app.data.dueCounter
 import com.tanglaile.app.data.longestStreak
+import com.tanglaile.app.data.planAt
 import com.tanglaile.app.data.reasonCounts
+import com.tanglaile.app.data.slotLabel
+import com.tanglaile.app.data.slotPart
+import com.tanglaile.app.data.slotTimeText
 import com.tanglaile.app.data.statusFor
+import com.tanglaile.app.data.takenCount
 import com.tanglaile.app.notify.CheckupReminder
 import com.tanglaile.app.notify.Reminder
 import kotlinx.coroutines.CoroutineScope
@@ -154,20 +166,21 @@ private val MONTH_NAMES = listOf("一月", "二月", "三月", "四月", "五月
 
 // 药盒月卡与分析页共用同一个月统计口径（用户共识第 13 条）；计数走 data/DoseStats 的 countPeriod
 private fun monthStats(
-    recMap: Map<LocalDate, DoseRecord>,
+    recMap: Map<LocalDate, List<DoseRecord>>,
     shown: YearMonth,
     today: LocalDate,
     startDate: LocalDate,
     floorDate: LocalDate,
+    due: (LocalDate) -> Int,
 ): PeriodStats {
     val isCurrent = YearMonth.from(today) == shown
     val from = if (shown == YearMonth.from(floorDate)) floorDate else shown.atDay(1)
     val to = when {
         !isCurrent -> shown.atEndOfMonth()
-        checkedIn(recMap, today) -> today
+        checkedIn(recMap, today, due(today)) -> today
         else -> today.minusDays(1)
     }
-    return countPeriod(recMap, from, to, today, startDate)
+    return countPeriod(recMap, from, to, today, startDate, due)
 }
 
 // 应用锁的会话记忆：同一进程内解开过就不再重复问（转屏重建也不问）；进程被杀后重新上锁
@@ -184,14 +197,25 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         notifGranted = Reminder.notificationsGranted(this)
         Reminder.ensureChannel(this)
-        Reminder.schedule(this)
-        CheckupReminder.schedule(this)
+        scheduleReminders()
         // 冷启动：开了应用锁就先锁着
         unlocked = !AppLock.enabled(this) || LockSession.unlocked
         setContent {
             if (!unlocked) LockScreen(onUnlocked = { LockSession.unlocked = true; unlocked = true })
             else if (notifGranted) App()
             else NotifGate(onRefresh = { notifGranted = Reminder.notificationsGranted(this) })
+        }
+    }
+
+    // 方案在库里：读出来再按每剂时间排提醒（主线程不碰数据库）
+    private fun scheduleReminders() {
+        lifecycleScope.launch {
+            val plan = withContext(Dispatchers.IO) {
+                val db = AppDb.get(this@MainActivity)
+                planAt(db.regimenDao().all(), LocalDate.now(), Meta.planMinute(this@MainActivity))
+            }
+            Reminder.schedule(this@MainActivity, plan)
+            CheckupReminder.schedule(this@MainActivity)
         }
     }
 
@@ -217,10 +241,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         // 用户可能去系统设置里开了通知/精确闹钟，回到前台时刷新门槛状态
         notifGranted = Reminder.notificationsGranted(this)
-        if (notifGranted) {
-            Reminder.schedule(this)
-            CheckupReminder.schedule(this)
-        }
+        if (notifGranted) scheduleReminders()
     }
 }
 
@@ -262,7 +283,7 @@ private fun NotifGate(onRefresh: () -> Unit) {
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "每天 ${Meta.planText(context)} 提醒一次；点通知上的「吃过了」，直接在通知栏打卡。",
+                        "按方案里每一剂的时间各提醒一次；点通知上的「吃过了」，直接在通知栏打卡。",
                         fontSize = 12.5.sp, color = Mid, lineHeight = 19.sp
                     )
                     Spacer(Modifier.height(12.dp))
@@ -382,11 +403,29 @@ private fun startGate(context: android.content.Context, intent: Intent): Boolean
 @Composable
 fun App() {
     val context = LocalContext.current
-    val dao = remember { AppDb.get(context).doseDao() }
+    val db = remember { AppDb.get(context) }
+    val dao = remember { db.doseDao() }
+    val regimenDao = remember { db.regimenDao() }
     val scope = rememberCoroutineScope()
     val today = remember { LocalDate.now() }
     // 导入备份后开始使用日会被改写，所以是可变状态而不是一次性读取
     var startDate by remember { mutableStateOf(Meta.startDate(context)) }
+    val fallbackMinute = remember { Meta.planMinute(context) }
+    // 方案历史：药名 / 片数 / 每日几次 / 每剂时间；为空时先落一条默认方案
+    val regimens by remember { regimenDao.observeAll() }.collectAsState(initial = emptyList())
+    LaunchedEffect(Unit) {
+        if (regimenDao.all().isEmpty()) {
+            regimenDao.upsert(
+                Regimen(
+                    effectiveFrom = Meta.startDate(context).toString(),
+                    drugName = "替拉依", pills = 3,
+                    slotTimes = Meta.planMinute(context).toString()
+                )
+            )
+        }
+    }
+    val due = remember(regimens, fallbackMinute) { dueCounter(regimens, fallbackMinute) }
+    val planToday = remember(regimens, fallbackMinute, today) { planAt(regimens, today, fallbackMinute) }
     val curMonth = remember(today) { YearMonth.from(today) }
     // 月历下界与补记窗口对齐：最近 90 天、安装日、最早记录三者取最早
     val earliestIso by remember { dao.observeEarliest() }.collectAsState(initial = null)
@@ -406,7 +445,7 @@ fun App() {
     val records by remember(shown) {
         dao.observeRange(shown.atDay(1).toString(), shown.atEndOfMonth().toString())
     }.collectAsState(initial = emptyList())
-    val recMap = records.associateBy { LocalDate.parse(it.date) }
+    val recMap = remember(records) { records.groupBy { LocalDate.parse(it.date) } }
 
     // 报告页用 -1 当页面键：点报告 = 文书从纸上落下；切 tab = 顺着 tab 的方向轻推一下
     val pageKey = if (showReport) -1 else tab
@@ -431,6 +470,7 @@ fun App() {
                 when (key) {
                     -1 -> ReportPage(
                         today = today, startDate = startDate, dao = dao,
+                        regimens = regimens, fallbackMinute = fallbackMinute,
                         onClose = { showReport = false }
                     )
                     1 -> RecordPage(
@@ -438,7 +478,9 @@ fun App() {
                         canPrev = canPrev, canNext = canNext,
                         onPrev = { shown = shown.minusMonths(1) },
                         onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap, dao = dao, scope = scope
+                        recMap = recMap,
+                        planFor = { d -> planAt(regimens, d, fallbackMinute) },
+                        dao = dao, scope = scope
                     )
                     2 -> CheckupPage(today = today)
                     3 -> AnalysisPage(
@@ -446,11 +488,12 @@ fun App() {
                         canPrev = canPrev, canNext = canNext,
                         onPrev = { shown = shown.minusMonths(1) },
                         onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap,
+                        recMap = recMap, due = due,
                         onOpenReport = { showReport = true }
                     )
                     4 -> MinePage(
-                        today = today, dao = dao, scope = scope,
+                        today = today, dao = dao, regimenDao = regimenDao, plan = planToday,
+                        fallbackMinute = fallbackMinute, scope = scope,
                         onImported = { startDate = Meta.startDate(context) }
                     )
                     else -> TodayPage(
@@ -458,7 +501,7 @@ fun App() {
                         canPrev = canPrev, canNext = canNext,
                         onPrev = { shown = shown.minusMonths(1) },
                         onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap, dao = dao, scope = scope,
+                        recMap = recMap, plan = planToday, due = due, dao = dao, scope = scope,
                         onOpenAnalysis = { tab = 3 },
                         onOpenCheckup = { tab = 2 }
                     )
@@ -481,7 +524,9 @@ private fun TodayPage(
     canNext: Boolean,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    recMap: Map<LocalDate, DoseRecord>,
+    recMap: Map<LocalDate, List<DoseRecord>>,
+    plan: Plan,
+    due: (LocalDate) -> Int,
     dao: DoseDao,
     scope: CoroutineScope,
     onOpenAnalysis: () -> Unit,
@@ -489,31 +534,58 @@ private fun TodayPage(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    var showUndo by remember { mutableStateOf(false) }
+    var undoSlot by remember { mutableStateOf<Int?>(null) }
+    var showDoses by remember { mutableStateOf(false) }
     val isCurrent = shown == curMonth
     val density = LocalDensity.current
     var drag by remember { mutableStateOf(0f) }
     // 打卡后今天格的章盖下去一次；0 = 还没打过，进页面不播
     var cellPop by remember { mutableIntStateOf(0) }
+    val scopeIO = scope
 
-    val planMinute = Meta.planMinute(context)
-    val planText = Meta.planText(context)
-    val todayRec = recMap[today]
-    val takenToday = todayRec != null && todayRec.status != "MISSED"
-    val takenAt: LocalTime? = todayRec?.takenMinuteOfDay?.let { LocalTime.of(it / 60, it % 60) }
-    val minutesToPlan = ChronoUnit.MINUTES.between(LocalTime.now(), LocalTime.of(planMinute / 60, planMinute % 60)).toInt()
+    val single = plan.doses == 1
+    val planText = plan.timeText(0)
+    val todayRecs = recMap[today].orEmpty()
+    val takenTodayCount = takenCount(todayRecs)
+    val takenToday = plan.doses > 0 && takenTodayCount >= plan.doses
+    fun slotTakenAt(slot: Int): LocalTime? =
+        todayRecs.firstOrNull { it.slot == slot }?.takenMinuteOfDay?.let { LocalTime.of(it / 60, it % 60) }
+    val nextSlot = (0 until plan.doses).firstOrNull { i ->
+        todayRecs.firstOrNull { it.slot == i }?.status.let { it != "TAKEN" && it != "LATE" }
+    }
+    val minutesToNext = nextSlot?.let { i ->
+        ChronoUnit.MINUTES.between(LocalTime.now(), LocalTime.of(plan.times[i] / 60, plan.times[i] % 60)).toInt()
+    }
+
+    fun markDose(slot: Int) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        cellPop++
+        scopeIO.launch(Dispatchers.IO) {
+            val now = LocalTime.now()
+            val minute = now.hour * 60 + now.minute
+            val slotTime = plan.times.getOrNull(slot) ?: plan.times.first()
+            val onTime = minute >= (slotTime - 120).coerceAtLeast(0) && minute <= slotTime + 120
+            dao.upsert(
+                DoseRecord(
+                    date = today.toString(),
+                    slot = slot,
+                    status = if (onTime) "TAKEN" else "LATE",
+                    takenMinuteOfDay = minute
+                )
+            )
+        }
+    }
 
     val days = shown.lengthOfMonth()
     val offset = shown.atDay(1).dayOfWeek.value % 7
     val rows = ((offset + days) + 6) / 7
     // 统计口径与分析页共用：最早记录（或开始使用日）起、显示月内；今天只有打了卡才进分母
-    val stats = monthStats(recMap, shown, today, startDate, floorDate)
+    val stats = monthStats(recMap, shown, today, startDate, floorDate, due)
     // 「晚」仍算服了，只有漏服不进按时数
-    val takenCount = stats.onTime + stats.late
+    val takenCountStat = stats.onTime + stats.late
     val missedText = when {
         stats.missed == 0 -> ""
-        stats.missed == 1 -> "一次漏服"
-        else -> "${stats.missed} 次漏服"
+        else -> "${stats.missed} 剂漏服"
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -548,30 +620,59 @@ private fun TodayPage(
                 Spacer(Modifier.height(8.dp))
                 if (isCurrent) {
                     Text(
-                        if (takenToday) "今晚这颗，已经吃了。" else "今晚 $planText，替拉依 3 片",
+                        when {
+                            single && takenToday -> "今天这剂，已经吃了。"
+                            single -> "今天 ${plan.label(0)}，${plan.name} ${plan.pills} 片"
+                            takenToday -> "今天 ${plan.doses} 剂，都吃了。"
+                            else -> "今天 ${plan.doses} 剂，${plan.name}"
+                        },
                         fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         when {
-                            takenToday -> "${takenAt?.format(TIME_FMT)} 记录，点 ${today.dayOfMonth} 号那格可以撤销。"
-                            minutesToPlan >= 0 -> "还有 $minutesToPlan 分钟。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
-                            else -> "过点了。点 ${today.dayOfMonth} 号那格，把糖补上。"
+                            single && takenToday -> "${slotTakenAt(0)?.format(TIME_FMT)} 记录，点 ${today.dayOfMonth} 号那格可以撤销。"
+                            single && minutesToNext != null && minutesToNext >= 0 -> "还有 $minutesToNext 分钟。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
+                            single -> "过点了。点 ${today.dayOfMonth} 号那格，把糖补上。"
+                            takenToday -> "每剂都点了章。点今天的格子可以逐剂撤销。"
+                            nextSlot != null && minutesToNext != null && minutesToNext >= 0 ->
+                                "下一剂${slotLabel(plan.times[nextSlot])}，还有 $minutesToNext 分钟。"
+                            nextSlot != null ->
+                                "下一剂${slotLabel(plan.times[nextSlot])} 过点了，在下面补上。"
+                            else -> "点今天的格子，把这一剂补上。"
                         },
                         fontSize = 13.sp, color = Mid
                     )
                 } else {
                     Text(
-                        if (stats.days == 0) "${MONTH_NAMES[shown.monthValue - 1]}：没有记录"
-                        else "${MONTH_NAMES[shown.monthValue - 1]}：${takenCount} / ${stats.days} 天按时",
+                        if (stats.due == 0) "${MONTH_NAMES[shown.monthValue - 1]}：没有记录"
+                        else "${MONTH_NAMES[shown.monthValue - 1]}：${takenCountStat} / ${stats.due} 剂按时",
                         fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        if (stats.days == 0) "补记过的日子会出现在这里。"
-                        else "漏服 ${stats.missed} 次 · 延迟 ${stats.late} 次。改记录去记录页。",
+                        if (stats.due == 0) "补记过的日子会出现在这里。"
+                        else "漏服 ${stats.missed} 剂 · 延迟 ${stats.late} 剂。改记录去记录页。",
                         fontSize = 13.sp, color = Mid
                     )
+                }
+            }
+
+            if (isCurrent && !single) {
+                Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp)) {
+                    for (slot in 0 until plan.doses) {
+                        val rec = todayRecs.firstOrNull { it.slot == slot }
+                        DoseRow(
+                            label = slotPart(plan.times[slot]),
+                            timeText = plan.timeText(slot),
+                            rec = rec,
+                            onClick = {
+                                if (rec?.status == "TAKEN" || rec?.status == "LATE") undoSlot = slot
+                                else markDose(slot)
+                            }
+                        )
+                        if (slot != plan.doses - 1) Spacer(Modifier.height(8.dp))
+                    }
                 }
             }
 
@@ -619,30 +720,26 @@ private fun TodayPage(
                                     Box(Modifier.weight(1f).fillMaxHeight().padding(3.dp)) {
                                         if (dayNum in 1..days) {
                                             val date = shown.atDay(dayNum)
+                                            val recs = recMap[date].orEmpty()
+                                            val dayDue = due(date)
+                                            val state = dayStateFor(recs, dayDue, date, today, startDate)
                                             Cell(
                                                 day = dayNum,
-                                                status = statusFor(recMap[date], date, today, startDate),
+                                                state = state,
+                                                partialText = if (state == DayState.Partial) "${takenCount(recs)}/$dayDue" else null,
                                                 isToday = isCurrent && date == today,
-                                                todayTimeLabel = takenAt?.format(TIME_FMT) ?: planText,
+                                                todayTimeLabel = if (single) {
+                                                    slotTakenAt(0)?.format(TIME_FMT) ?: planText
+                                                } else {
+                                                    "${takenCount(recs)}/$dayDue"
+                                                },
                                                 popKey = cellPop,
                                                 onTap = {
-                                                    if (takenToday) showUndo = true
-                                                    else {
+                                                    if (single) {
+                                                        if (takenToday) undoSlot = 0 else markDose(0)
+                                                    } else {
                                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        cellPop++
-                                                        scope.launch(Dispatchers.IO) {
-                                                            val now = LocalTime.now()
-                                                            val minute = now.hour * 60 + now.minute
-                                                            val onTime = minute >= (planMinute - 120).coerceAtLeast(0) &&
-                                                                minute <= planMinute + 120
-                                                            dao.upsert(
-                                                                DoseRecord(
-                                                                    date = today.toString(),
-                                                                    status = if (onTime) "TAKEN" else "LATE",
-                                                                    takenMinuteOfDay = minute
-                                                                )
-                                                            )
-                                                        }
+                                                        showDoses = true
                                                     }
                                                 }
                                             )
@@ -660,11 +757,15 @@ private fun TodayPage(
                         Stamp(15.dp)
                         Spacer(Modifier.width(5.dp))
                         Text("已服", fontSize = 11.sp, color = Mid)
-                        Spacer(Modifier.width(18.dp))
+                        Spacer(Modifier.width(14.dp))
+                        Box(Modifier.graphicsLayer { alpha = 0.4f }) { Stamp(15.dp) }
+                        Spacer(Modifier.width(5.dp))
+                        Text("部分", fontSize = 11.sp, color = Mid)
+                        Spacer(Modifier.width(14.dp))
                         MissMark(13.dp)
                         Spacer(Modifier.width(5.dp))
                         Text("漏服", fontSize = 11.sp, color = Mid)
-                        Spacer(Modifier.width(18.dp))
+                        Spacer(Modifier.width(14.dp))
                         Text("晚", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
                         Spacer(Modifier.width(5.dp))
                         Text("延迟", fontSize = 11.sp, color = Mid)
@@ -717,10 +818,10 @@ private fun TodayPage(
                     Spacer(Modifier.height(2.dp))
                     Text(
                         when {
-                            stats.days == 0 && isCurrent -> "今晚 $planText，第一颗"
-                            stats.days == 0 -> "没有记录"
-                            missedText.isEmpty() -> "$takenCount / ${stats.days} 天按时"
-                            else -> "$takenCount / ${stats.days} 天按时 · $missedText"
+                            stats.due == 0 && isCurrent -> "第一剂还在路上"
+                            stats.due == 0 -> "没有记录"
+                            missedText.isEmpty() -> "$takenCountStat / ${stats.due} 剂按时"
+                            else -> "$takenCountStat / ${stats.due} 剂按时 · $missedText"
                         },
                         fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0)
                     )
@@ -731,20 +832,24 @@ private fun TodayPage(
         Spacer(Modifier.height(10.dp))
     }
 
-    if (showUndo) {
+    undoSlot?.let { slot ->
+        val at = slotTakenAt(slot)
         ModalBottomSheet(
-            onDismissRequest = { showUndo = false },
+            onDismissRequest = { undoSlot = null },
             containerColor = Paper,
             contentColor = Ink,
             dragHandle = { SheetHandle() }
         ) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
                 Text(
-                    "今天 · ${takenAt?.format(TIME_FMT) ?: planText} 已记录",
+                    "今天 · ${slotLabel(plan.times.getOrElse(slot) { plan.times.first() })} 已记录",
                     fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink
                 )
                 Spacer(Modifier.height(8.dp))
-                Text("替拉依 3 片。撤销后，${today.dayOfMonth} 号会回到未服状态。", fontSize = 13.sp, color = Mid)
+                Text(
+                    "${plan.name} ${plan.pills} 片${if (at != null) "，${at.format(TIME_FMT)} 点的章" else ""}。撤销后这一剂回到未服。",
+                    fontSize = 13.sp, color = Mid
+                )
                 Spacer(Modifier.height(20.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Box(
@@ -753,20 +858,20 @@ private fun TodayPage(
                             .clip(RoundedCornerShape(10.dp))
                             .border(1.dp, Miss.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
                             .clickable {
-                                scope.launch(Dispatchers.IO) { dao.delete(today.toString()) }
-                                showUndo = false
+                                scope.launch(Dispatchers.IO) { dao.delete(today.toString(), slot) }
+                                undoSlot = null
                             }
                             .padding(vertical = 13.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("撤销记录", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Miss)
+                        Text("撤销这一剂", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Miss)
                     }
                     Box(
                         Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(Ink)
-                            .clickable { showUndo = false }
+                            .clickable { undoSlot = null }
                             .padding(vertical = 13.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -774,6 +879,81 @@ private fun TodayPage(
                     }
                 }
             }
+        }
+    }
+
+    if (showDoses) {
+        ModalBottomSheet(
+            onDismissRequest = { showDoses = false },
+            containerColor = Paper,
+            contentColor = Ink,
+            dragHandle = { SheetHandle() }
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp)) {
+                Text("今天 · ${plan.doses} 剂", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (takenToday) "都点过章了。点一行可以撤销那一剂。" else "点一行记下那一剂；已经吃了的点一下可以撤销。",
+                    fontSize = 13.sp, color = Mid
+                )
+                Spacer(Modifier.height(16.dp))
+                for (slot in 0 until plan.doses) {
+                    val rec = todayRecs.firstOrNull { it.slot == slot }
+                    DoseRow(
+                        label = slotPart(plan.times[slot]),
+                        timeText = plan.timeText(slot),
+                        rec = rec,
+                        onClick = {
+                            showDoses = false
+                            if (rec?.status == "TAKEN" || rec?.status == "LATE") undoSlot = slot
+                            else markDose(slot)
+                        }
+                    )
+                    if (slot != plan.doses - 1) Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
+    }
+}
+
+// 今天页 / 补剂面板里的单剂行：左侧时段与计划时间，右侧已服时间或未服
+@Composable
+private fun DoseRow(
+    label: String,
+    timeText: String,
+    rec: DoseRecord?,
+    onClick: () -> Unit,
+) {
+    val taken = rec?.status == "TAKEN" || rec?.status == "LATE"
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Card)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
+            Spacer(Modifier.height(1.dp))
+            Text("计划 $timeText", fontSize = 11.5.sp, color = Mid)
+        }
+        when {
+            taken -> Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("✓", fontSize = 15.sp, fontWeight = FontWeight.Black, color = Green)
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    rec?.takenMinuteOfDay?.let { LocalTime.of(it / 60, it % 60).format(TIME_FMT) } ?: "已记",
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Green
+                )
+                if (rec?.status == "LATE") {
+                    Spacer(Modifier.width(6.dp))
+                    Text("晚", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Sugar)
+                }
+            }
+            rec?.status == "MISSED" -> Text("补记为漏服", fontSize = 12.sp, color = Miss)
+            else -> Text("未服 · 点一下", fontSize = 12.sp, color = Color(0x941D1D1A))
         }
     }
 }
@@ -789,12 +969,13 @@ private fun AnalysisPage(
     canNext: Boolean,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    recMap: Map<LocalDate, DoseRecord>,
+    recMap: Map<LocalDate, List<DoseRecord>>,
+    due: (LocalDate) -> Int,
     onOpenReport: () -> Unit,
 ) {
-    val stats = monthStats(recMap, shown, today, startDate, floorDate)
+    val stats = monthStats(recMap, shown, today, startDate, floorDate, due)
     val adherent = stats.onTime + stats.late
-    val rate = if (stats.days == 0) null else adherent * 100.0 / stats.days
+    val rate = if (stats.due == 0) null else adherent * 100.0 / stats.due
     val rateText = when {
         rate == null -> "—"
         rate == rate.toInt().toDouble() -> rate.toInt().toString()
@@ -803,12 +984,12 @@ private fun AnalysisPage(
 
     val from = stats.from
     val to = stats.to
-    val best = if (from != null && to != null) longestStreak(recMap, from, to, today, startDate)
+    val best = if (from != null && to != null) longestStreak(recMap, from, to, today, startDate, due)
     else Streak(0, null, null)
     val streakRange = if (best.start != null && best.end != null)
         "${best.start!!.format(DATE_FMT)} → ${best.end!!.format(DATE_FMT)}"
     else "还没有连续记录"
-    val reasons = if (from != null && to != null) reasonCounts(recMap, from, to, today, startDate)
+    val reasons = if (from != null && to != null) reasonCounts(recMap, from, to, today, startDate, due)
     else emptyMap()
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -897,7 +1078,9 @@ private fun AnalysisPage(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     for (dayNum in 1..shown.lengthOfMonth()) {
                         val date = shown.atDay(dayNum)
-                        val st = statusFor(recMap[date], date, today, startDate)
+                        val recs = recMap[date].orEmpty()
+                        val dayDue = due(date)
+                        val st = dayStateFor(recs, dayDue, date, today, startDate)
                         val isToday = date == today
                         Box(
                             Modifier
@@ -906,9 +1089,10 @@ private fun AnalysisPage(
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(
                                     when (st) {
-                                        DStatus.Taken -> Green
-                                        DStatus.Late -> SugarDeep
-                                        DStatus.Missed -> Miss.copy(alpha = 0.16f)
+                                        DayState.Taken -> Green
+                                        DayState.Late -> SugarDeep
+                                        DayState.Partial -> Sugar.copy(alpha = 0.38f)
+                                        DayState.Missed -> Miss.copy(alpha = 0.16f)
                                         null -> Color(0x0F1D1D1A)
                                     }
                                 )
@@ -918,7 +1102,14 @@ private fun AnalysisPage(
                                     else Modifier
                                 )
                         ) {
-                            if (st == DStatus.Missed) {
+                            if (st == DayState.Partial) {
+                                Text(
+                                    "${takenCount(recs)}/$dayDue",
+                                    modifier = Modifier.align(Alignment.Center),
+                                    fontSize = 8.sp, fontWeight = FontWeight.Black, color = Color(0xFF6B4B22)
+                                )
+                            }
+                            if (st == DayState.Missed) {
                                 Canvas(Modifier.matchParentSize()) {
                                     val step = 6.dp.toPx()
                                     var x = -size.height
@@ -942,9 +1133,10 @@ private fun AnalysisPage(
                     Text("${shown.lengthOfMonth()}", fontSize = 10.sp, color = Faint)
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LegendDot(Green, "已服")
                     LegendDot(SugarDeep, "延迟")
+                    LegendDot(Sugar.copy(alpha = 0.38f), "部分")
                     LegendDot(Miss.copy(alpha = 0.28f), "漏服")
                     LegendDot(Color(0x1A1D1D1A), "无记录")
                 }
@@ -999,11 +1191,11 @@ private fun AnalysisPage(
                 Column {
                     Text("这个月", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
                     Spacer(Modifier.height(6.dp))
-                    CountRow("已服", adherent, Green)
-                    CountRow("其中延迟", stats.late, SugarDeep)
-                    CountRow("漏服", stats.missed, Miss)
+                    CountRow("已服", adherent, Green, "剂")
+                    CountRow("其中延迟", stats.late, SugarDeep, "剂")
+                    CountRow("漏服", stats.missed, Miss, "剂")
                     Spacer(Modifier.height(4.dp))
-                    Text("延迟也算吃到了，只有漏服不计。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
+                    Text("按剂次算。延迟也算吃到了，只有漏服不计。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
                 }
             }
         }
@@ -1046,11 +1238,11 @@ private fun AnalysisPage(
                                     )
                                 }
                                 Spacer(Modifier.width(10.dp))
-                                Text("$n 次", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
+                                Text("$n 剂", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
                             }
                         }
                     Spacer(Modifier.height(6.dp))
-                    Text("在记录页点开那天填写，可以不填。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
+                    Text("在记录页点开那一剂填写，可以不填。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
                 }
             }
         }
@@ -1058,7 +1250,7 @@ private fun AnalysisPage(
         Spacer(Modifier.height(14.dp))
         Text(
             when {
-                stats.days == 0 -> "从第一颗开始，这里会长出你的节奏。"
+                stats.due == 0 -> "从第一剂开始，这里会长出你的节奏。"
                 stats.missed == 0 -> "这个月没有漏服。"
                 else -> "漏了就记上，数据不会骂你。"
             },
@@ -1079,15 +1271,18 @@ internal fun LegendDot(color: Color, label: String) {
 }
 
 @Composable
-private fun CountRow(label: String, value: Int, color: Color) {
+private fun CountRow(label: String, value: Int, color: Color, unit: String) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(label, fontSize = 12.sp, color = Mid)
-        Text("$value 天", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = color)
+        Text("$value $unit", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = color)
     }
 }
+
+// 记录页的一条：某天某一剂漏了或晚了
+private data class RecordEvent(val date: LocalDate, val slot: Int, val st: DStatus, val rec: DoseRecord?)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1099,11 +1294,13 @@ private fun RecordPage(
     canNext: Boolean,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    recMap: Map<LocalDate, DoseRecord>,
+    recMap: Map<LocalDate, List<DoseRecord>>,
+    planFor: (LocalDate) -> Plan,
     dao: DoseDao,
     scope: CoroutineScope,
 ) {
-    var editDate by remember { mutableStateOf<LocalDate?>(null) }
+    // 正在补记的是「哪一天的第几剂」
+    var edit by remember { mutableStateOf<Pair<LocalDate, Int>?>(null) }
     // 补记窗口：最近 90 天；安装前无记录的日子不派生漏服
     val windowStart = today.minusDays(90)
 
@@ -1111,15 +1308,19 @@ private fun RecordPage(
     val until = minOf(shown.atEndOfMonth(), today.minusDays(1))
     val days = if (until.isBefore(from)) emptyList() else
         generateSequence(from) { it.plusDays(1) }.takeWhile { !it.isAfter(until) }.toList()
-    val events = days.mapNotNull { d ->
-        when (statusFor(recMap[d], d, today, startDate)) {
-            DStatus.Missed -> Triple(d, DStatus.Missed, recMap[d])
-            DStatus.Late -> Triple(d, DStatus.Late, recMap[d])
-            else -> null
+    val events = days.flatMap { d ->
+        val recs = recMap[d].orEmpty()
+        (0 until planFor(d).doses).mapNotNull { slot ->
+            val rec = recs.firstOrNull { it.slot == slot }
+            when (statusFor(rec, d, today, startDate)) {
+                DStatus.Missed -> RecordEvent(d, slot, DStatus.Missed, rec)
+                DStatus.Late -> RecordEvent(d, slot, DStatus.Late, rec)
+                else -> null
+            }
         }
-    }.reversed()
-    val missedCount = events.count { it.second == DStatus.Missed }
-    val lateCount = events.count { it.second == DStatus.Late }
+    }.sortedWith(compareByDescending<RecordEvent> { it.date }.thenBy { it.slot })
+    val missedCount = events.count { it.st == DStatus.Missed }
+    val lateCount = events.count { it.st == DStatus.Late }
 
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 12.dp)) {
@@ -1157,7 +1358,7 @@ private fun RecordPage(
             Spacer(Modifier.height(4.dp))
             Text(
                 if (events.isEmpty()) "这个月没有漏服，也没有延迟。"
-                else "本月 ${missedCount} 次漏服，${lateCount} 次延迟。都记在这里。",
+                else "本月 ${missedCount} 剂漏服，${lateCount} 剂延迟。都记在这里。",
                 fontSize = 13.sp, color = Mid
             )
         }
@@ -1168,8 +1369,8 @@ private fun RecordPage(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 14.dp)
         ) {
-            events.forEach { (d, st, rec) ->
-                EventCard(d, st, rec) { editDate = d }
+            events.forEach { e ->
+                EventCard(e.date, e.slot, planFor(e.date), e.st, e.rec) { edit = e.date to e.slot }
                 Spacer(Modifier.height(10.dp))
             }
             if (events.isEmpty()) {
@@ -1177,7 +1378,7 @@ private fun RecordPage(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(16.dp)
                 ) {
                     Text(
-                        if (days.none { recMap[it] != null }) "这个月还没有记录。想起来的，点下面补记。"
+                        if (days.none { !recMap[it].isNullOrEmpty() }) "这个月还没有记录。想起来的，点下面补记。"
                         else "这几天都记上了。有漏掉的，点下面补记。",
                         fontSize = 13.sp, color = Mid
                     )
@@ -1188,7 +1389,14 @@ private fun RecordPage(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable { editDate = today.minusDays(1) }
+                    .clickable {
+                        val yesterday = today.minusDays(1)
+                        val recs = recMap[yesterday].orEmpty()
+                        val slot = (0 until planFor(yesterday).doses).firstOrNull { i ->
+                            recs.none { it.slot == i }
+                        } ?: 0
+                        edit = yesterday to slot
+                    }
                     .drawBehind {
                         drawRoundRect(
                             color = Faint,
@@ -1201,7 +1409,7 @@ private fun RecordPage(
                     .padding(vertical = 14.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text("补记一天", fontSize = 14.sp, color = Mid)
+                Text("补记一剂", fontSize = 14.sp, color = Mid)
             }
             Spacer(Modifier.height(18.dp))
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Sugar.copy(alpha = 0.07f)).padding(14.dp)) {
@@ -1218,41 +1426,49 @@ private fun RecordPage(
         }
     }
 
-    val d = editDate
-    if (d != null) {
+    val editing = edit
+    if (editing != null) {
+        val d = editing.first
+        val slot = editing.second
         EditSheet(
             date = d,
+            slot = slot,
+            plan = planFor(d),
             minDate = windowStart,
             maxDate = today,
-            rec = recMap[d],
-            onMove = { editDate = it },
+            rec = recMap[d].orEmpty().firstOrNull { it.slot == slot },
+            onMove = { newDate ->
+                edit = newDate to slot.coerceAtMost(planFor(newDate).doses - 1)
+            },
+            onSlot = { s -> edit = d to s },
             onApply = { status, reason ->
                 scope.launch(Dispatchers.IO) {
                     dao.upsert(
                         DoseRecord(
-                            date = d.toString(), status = status,
+                            date = d.toString(), slot = slot, status = status,
                             takenMinuteOfDay = null, reason = reason
                         )
                     )
                 }
-                editDate = null
+                edit = null
             },
             onDelete = {
-                scope.launch(Dispatchers.IO) { dao.delete(d.toString()) }
-                editDate = null
+                scope.launch(Dispatchers.IO) { dao.delete(d.toString(), slot) }
+                edit = null
             },
-            onDismiss = { editDate = null }
+            onDismiss = { edit = null }
         )
     }
 }
 
 @Composable
-private fun EventCard(d: LocalDate, st: DStatus, rec: DoseRecord?, onClick: () -> Unit) {
+private fun EventCard(d: LocalDate, slot: Int, plan: Plan, st: DStatus, rec: DoseRecord?, onClick: () -> Unit) {
     val isMissed = st == DStatus.Missed
     val timeText = rec?.takenMinuteOfDay?.let { "%02d:%02d".format(it / 60, it % 60) }
+    val slotText = slotLabel(plan.times.getOrElse(slot) { plan.times.first() })
     val detail = when {
-        isMissed && rec != null -> "记下的漏服。点开可以改。"
-        isMissed -> "当天没有记录。点开可以补记。"
+        isMissed && rec != null -> "这一剂记下了漏服。点开可以改。"
+        isMissed -> "这一剂没有记录。点开可以补记。"
         timeText != null -> "$timeText 吃的，超出了窗口。"
         else -> "补记的延迟。"
     }
@@ -1288,6 +1504,8 @@ private fun EventCard(d: LocalDate, st: DStatus, rec: DoseRecord?, onClick: () -
                 }
             }
             Spacer(Modifier.height(8.dp))
+            Text(slotText, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Mid)
+            Spacer(Modifier.height(3.dp))
             Text(detail, fontSize = 13.sp, color = Mid)
             val reasonLabel = DoseReason.of(rec?.reason)?.label
             if (reasonLabel != null) {
@@ -1302,17 +1520,21 @@ private fun EventCard(d: LocalDate, st: DStatus, rec: DoseRecord?, onClick: () -
 @Composable
 private fun EditSheet(
     date: LocalDate,
+    slot: Int,
+    plan: Plan,
     minDate: LocalDate,
     maxDate: LocalDate,
     rec: DoseRecord?,
     onMove: (LocalDate) -> Unit,
+    onSlot: (Int) -> Unit,
     onApply: (String, String?) -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var pick by remember(date, rec) { mutableStateOf(rec?.status ?: "MISSED") }
-    var reason by remember(date, rec) { mutableStateOf(rec?.reason) }
+    var pick by remember(date, slot, rec) { mutableStateOf(rec?.status ?: "MISSED") }
+    var reason by remember(date, slot, rec) { mutableStateOf(rec?.reason) }
     val options = listOf("TAKEN" to "按时吃了", "LATE" to "晚吃了", "MISSED" to "漏服")
+    val slotSafe = slot.coerceIn(0, plan.doses - 1)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1334,12 +1556,19 @@ private fun EditSheet(
                         color = if (date > minDate) Ink else Color(0x221D1D1A)
                     )
                 }
-                Text(
-                    "${date.monthValue} 月 ${date.dayOfMonth} 日 · 周${WEEK[date.dayOfWeek.value % 7]}",
-                    modifier = Modifier.weight(1f),
-                    fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink,
-                    textAlign = TextAlign.Center
-                )
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        "${date.monthValue} 月 ${date.dayOfMonth} 日 · 周${WEEK[date.dayOfWeek.value % 7]}",
+                        fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        slotLabel(plan.times.getOrElse(slotSafe) { plan.times.first() }) + " 这一剂",
+                        fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Mid,
+                        textAlign = TextAlign.Center
+                    )
+                }
                 Box(
                     Modifier
                         .size(44.dp)
@@ -1365,6 +1594,29 @@ private fun EditSheet(
                 modifier = Modifier.fillMaxWidth(),
                 fontSize = 11.sp, color = Color(0x991D1D1A), textAlign = TextAlign.Center
             )
+            if (plan.doses > 1) {
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (i in 0 until plan.doses) {
+                        val on = i == slotSafe
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (on) SugarDeep else Color(0x0F1D1D1A))
+                                .clickable { onSlot(i) }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                slotLabel(plan.times[i]),
+                                fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                                color = if (on) Color(0xFFF7F1E6) else Ink
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(18.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 options.forEach { (value, label) ->
@@ -1458,7 +1710,8 @@ internal fun SheetHandle() {
 @Composable
 private fun Cell(
     day: Int,
-    status: DStatus?,
+    state: DayState?,
+    partialText: String?,
     isToday: Boolean,
     todayTimeLabel: String,
     popKey: Int,
@@ -1466,8 +1719,8 @@ private fun Cell(
 ) {
     // 今天格打卡：章出现的那一刻才播压回（记录从库里回来晚于点击，不能按点击起播）
     val pop = remember { Animatable(1f) }
-    LaunchedEffect(popKey, status) {
-        if (isToday && popKey > 0 && (status == DStatus.Taken || status == DStatus.Late)) {
+    LaunchedEffect(popKey, state) {
+        if (isToday && popKey > 0 && state != null && state != DayState.Missed) {
             pop.snapTo(1.45f)
             pop.animateTo(1f, spring(dampingRatio = 0.5f, stiffness = 300f))
         }
@@ -1492,16 +1745,24 @@ private fun Cell(
             fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0x851D1D1A)
         )
         if (!isToday) {
-            when (status) {
-                DStatus.Missed -> MissMark(22.dp)
-                DStatus.Taken, DStatus.Late -> Stamp(22.dp)
-                else -> Unit
+            when (state) {
+                DayState.Missed -> MissMark(22.dp)
+                DayState.Taken -> Stamp(22.dp)
+                DayState.Late -> Stamp(22.dp)
+                // 一天多剂只吃了一部分：淡章 + 还差几剂
+                DayState.Partial -> Box(Modifier.graphicsLayer { alpha = 0.4f }) { Stamp(22.dp) }
+                null -> Unit
             }
-            if (status == DStatus.Late) {
-                Text(
+            when (state) {
+                DayState.Late -> Text(
                     "晚", modifier = Modifier.align(Alignment.BottomEnd).padding(end = 5.dp, bottom = 4.dp),
                     fontSize = 8.5.sp, fontWeight = FontWeight.Bold, color = SugarDeep
                 )
+                DayState.Partial -> if (partialText != null) Text(
+                    partialText, modifier = Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 3.dp),
+                    fontSize = 8.5.sp, fontWeight = FontWeight.Bold, color = SugarDeep
+                )
+                else -> Unit
             }
         }
         if (isToday) {
@@ -1509,7 +1770,7 @@ private fun Cell(
                 Modifier.align(Alignment.Center).padding(top = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (status == DStatus.Taken || status == DStatus.Late) {
+                if (state != null && state != DayState.Missed) {
                     Box(Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }) {
                         Stamp(22.dp)
                     }
@@ -1580,6 +1841,9 @@ private fun MissMark(size: Dp) {
 private fun MinePage(
     today: LocalDate,
     dao: DoseDao,
+    regimenDao: RegimenDao,
+    plan: Plan,
+    fallbackMinute: Int,
     scope: CoroutineScope,
     onImported: () -> Unit,
 ) {
@@ -1590,6 +1854,7 @@ private fun MinePage(
     var importHint by remember { mutableStateOf("") }
     var pendingBytes by remember { mutableStateOf<ByteArray?>(null) }
     var showReminder by remember { mutableStateOf(false) }
+    var showRegimen by remember { mutableStateOf(false) }
     var showSetup by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
     var lockTick by remember { mutableStateOf(0) }
@@ -1597,8 +1862,7 @@ private fun MinePage(
     val count by remember { dao.observeCount() }.collectAsState(initial = 0)
     val notifTitle = remember(notifyVersion) { Reminder.title(context) }
     val notifContent = remember(notifyVersion) { Reminder.content(context) }
-    val planText = remember(notifyVersion) { Meta.planText(context) }
-    val nextText = remember(notifyVersion) { Reminder.nextText(context) }
+    val nextText = remember(notifyVersion, plan) { Reminder.nextText(plan) }
     val resumeTick = rememberResumeTick()
     val exactOn = remember(resumeTick) { exactAlarmOk(context) }
     val batteryOn = remember(resumeTick) { batteryOk(context) }
@@ -1673,13 +1937,17 @@ private fun MinePage(
                     .padding(horizontal = 18.dp)
                     .padding(top = 14.dp)
             ) {
-                // 我的方案
+                // 我的方案：点开可以改药名、片数、一天几剂、每剂时间；改动从今天起生效
                 Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+                        .clickable { showRegimen = true }
                         .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
                     Column {
-                        Text("我的方案", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("我的方案", modifier = Modifier.weight(1f), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp)
+                            Text("改 ›", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Sugar)
+                        }
                         Spacer(Modifier.height(9.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
@@ -1691,12 +1959,9 @@ private fun MinePage(
                             )
                             Spacer(Modifier.width(10.dp))
                             Column {
-                                Text("替拉依", fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
+                                Text(plan.name, fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
                                 Spacer(Modifier.height(1.dp))
-                                Text(
-                                    "替诺福韦 + 拉米夫定 + 依非韦伦 · 每晚 $planText · 3 片",
-                                    fontSize = 12.sp, color = Mid
-                                )
+                                Text(plan.summary(), fontSize = 12.sp, color = Mid)
                             }
                         }
                     }
@@ -1712,23 +1977,11 @@ private fun MinePage(
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("提醒", modifier = Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Black, color = Ink)
                             Text(
-                                "每天 $planText",
+                                plan.times.joinToString(" / ") { slotTimeText(it) },
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
                                     .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        TimePickerDialog(
-                                            context,
-                                            { _, h, m ->
-                                                Meta.setPlanMinute(context, h * 60 + m)
-                                                Reminder.schedule(context)
-                                                notifyVersion++
-                                            },
-                                            Meta.planMinute(context) / 60,
-                                            Meta.planMinute(context) % 60,
-                                            true
-                                        ).show()
-                                    }
+                                    .clickable { showRegimen = true }
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                                 fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Ink
                             )
@@ -1758,7 +2011,7 @@ private fun MinePage(
                                     .clip(RoundedCornerShape(9.dp))
                                     .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(9.dp))
                                     .clickable {
-                                        Reminder.post(context, today.toString())
+                                        Reminder.post(context, today.toString(), 0)
                                         toast = "已发一条测试提醒"
                                     }
                                     .padding(vertical = 8.dp),
@@ -1905,6 +2158,7 @@ private fun MinePage(
                             startDate = Meta.startDate(context).toString(),
                             exportedAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")),
                             records = dao.getAll(),
+                            regimens = regimenDao.all(),
                             hint = hint,
                             password = password.toCharArray()
                         )
@@ -1929,6 +2183,11 @@ private fun MinePage(
                         AppDb.get(context).withTransaction {
                             dao.deleteAll()
                             dao.insertAll(payload.records)
+                            // 方案一起恢复；旧备份没有方案，本机方案保留原位
+                            if (payload.regimens.isNotEmpty()) {
+                                regimenDao.deleteAll()
+                                regimenDao.insertAll(payload.regimens)
+                            }
                         }
                     }
                     val sd = runCatching { LocalDate.parse(payload.startDate) }.getOrNull()
@@ -1957,6 +2216,29 @@ private fun MinePage(
         )
     }
 
+    if (showRegimen) {
+        RegimenSheet(
+            initial = plan,
+            onSave = { name, pills, times ->
+                scope.launch {
+                    val reg = Regimen(
+                        effectiveFrom = today.toString(),
+                        drugName = name.trim().ifBlank { plan.name },
+                        pills = pills,
+                        slotTimes = times.joinToString(",")
+                    )
+                    withContext(Dispatchers.IO) { regimenDao.upsert(reg) }
+                    // 新方案从今天起生效，旧记录按旧方案算，不追溯
+                    Reminder.schedule(context, Plan(reg.drugName, reg.pills, reg.times()))
+                    notifyVersion++
+                    showRegimen = false
+                    toast = "方案已更新，从今天起生效"
+                }
+            },
+            onDismiss = { showRegimen = false }
+        )
+    }
+
     if (showSetup) {
         ReminderSetupSheet(onDismiss = { showSetup = false })
     }
@@ -1970,6 +2252,126 @@ private fun MinePage(
             },
             onDismiss = { showLockSheet = false }
         )
+    }
+}
+
+// 方案弹层：药名 / 每次片数 / 一天几剂 / 每剂时间。保存后从今天起生效，旧记录不追溯。
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RegimenSheet(
+    initial: Plan,
+    onSave: (String, Int, List<Int>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var name by remember(initial) { mutableStateOf(initial.name) }
+    var pills by remember(initial) { mutableIntStateOf(initial.pills) }
+    var doses by remember(initial) { mutableIntStateOf(initial.doses.coerceIn(1, 2)) }
+    var times by remember(initial) {
+        val first = initial.times.firstOrNull() ?: (22 * 60)
+        mutableStateOf(
+            if (initial.times.size >= 2) initial.times.take(2)
+            else listOf(first, (first + 12 * 60) % 1440)
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 30.dp).imePadding()
+        ) {
+            Text("我的方案", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "改动从今天起生效。以前的日子按当时的方案算，不追溯。",
+                fontSize = 13.sp, color = Mid, lineHeight = 20.sp
+            )
+            Spacer(Modifier.height(16.dp))
+            Field(name, "药名 · 可以写简称", { name = it })
+            Spacer(Modifier.height(16.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("每次片数", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Spacer(Modifier.height(1.dp))
+                    Text("$pills 片", fontSize = 12.sp, color = Mid)
+                }
+                StepButton("−", enabled = pills > 1) { pills-- }
+                Spacer(Modifier.width(10.dp))
+                StepButton("+", enabled = pills < 10) { pills++ }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("一天几次", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Ink)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(1 to "一天一次", 2 to "一天两次").forEach { (n, label) ->
+                    val on = doses == n
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (on) Ink else Color(0x0F1D1D1A))
+                            .clickable { doses = n }
+                            .padding(vertical = 11.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = if (on) Color(0xFFF2F3EC) else Ink
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            for (i in 0 until doses) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Card)
+                        .clickable {
+                            TimePickerDialog(
+                                context,
+                                { _, h, m ->
+                                    times = times.toMutableList().also { it[i] = h * 60 + m }
+                                },
+                                times[i] / 60, times[i] % 60, true
+                            ).show()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (doses == 1) "每天的提醒时间" else "第 ${i + 1} 剂",
+                        modifier = Modifier.weight(1f),
+                        fontSize = 13.sp, color = Ink
+                    )
+                    Text(slotTimeText(times[i]), fontSize = 15.sp, fontWeight = FontWeight.Black, color = SugarDeep)
+                    Spacer(Modifier.width(4.dp))
+                    Text("改 ›", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
+                }
+                if (i != doses - 1) Spacer(Modifier.height(8.dp))
+            }
+            Spacer(Modifier.height(20.dp))
+            InkButton("保存方案") { onSave(name, pills, times.take(doses).sorted()) }
+        }
+    }
+}
+
+@Composable
+private fun StepButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(9.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = if (enabled) Ink else Color(0x331D1D1A))
     }
 }
 

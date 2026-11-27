@@ -10,37 +10,38 @@ data class ReportData(
     val stats: PeriodStats,
     val rate: Double?,
     val streak: Streak,
-    val days: List<DStatus?>,
+    val days: List<DayState?>,
     val missedDates: List<LocalDate>,
     val planText: String,
     val generatedOn: LocalDate,
 )
 
 fun buildReport(
-    recMap: Map<LocalDate, DoseRecord>,
+    recMap: Map<LocalDate, List<DoseRecord>>,
     today: LocalDate,
     startDate: LocalDate,
     spanDays: Int,
     planText: String,
+    due: (LocalDate) -> Int,
     generatedOn: LocalDate = today,
 ): ReportData {
-    val (from, to) = reportWindow(today, checkedIn(recMap, today), spanDays)
-    val stats = countPeriod(recMap, from, to, today, startDate)
+    val (from, to) = reportWindow(today, checkedIn(recMap, today, due(today)), spanDays)
+    val stats = countPeriod(recMap, from, to, today, startDate, due)
     val days = if (to.isBefore(from)) emptyList() else
         generateSequence(from) { it.plusDays(1) }
             .takeWhile { !it.isAfter(to) }
-            .map { statusFor(recMap[it], it, today, startDate) }
+            .map { dayStateFor(recMap[it].orEmpty(), due(it), it, today, startDate) }
             .toList()
     return ReportData(
         spanDays = spanDays,
         from = from,
         to = to,
         stats = stats,
-        rate = if (stats.days == 0) null else stats.taken * 100.0 / stats.days,
-        streak = longestStreak(recMap, from, to, today, startDate),
+        rate = if (stats.due == 0) null else stats.taken * 100.0 / stats.due,
+        streak = longestStreak(recMap, from, to, today, startDate, due),
         days = days,
         missedDates = days.withIndex()
-            .filter { it.value == DStatus.Missed }
+            .filter { it.value == DayState.Missed || it.value == DayState.Partial }
             .map { from.plusDays(it.index.toLong()) },
         planText = planText,
         generatedOn = generatedOn,

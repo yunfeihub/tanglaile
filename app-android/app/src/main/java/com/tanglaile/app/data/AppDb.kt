@@ -20,12 +20,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 @Database(
-    entities = [DoseRecord::class, CheckupRecord::class, CheckupValue::class],
-    version = 3,
+    entities = [DoseRecord::class, Regimen::class, CheckupRecord::class, CheckupValue::class],
+    version = 4,
     exportSchema = false
 )
 abstract class AppDb : RoomDatabase() {
     abstract fun doseDao(): DoseDao
+    abstract fun regimenDao(): RegimenDao
     abstract fun checkupDao(): CheckupDao
 
     companion object {
@@ -66,11 +67,34 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        // v4：一天多剂——dose_records 主键改为 (date, slot)，旧记录一律记为第 1 剂；
+        // 新增 regimens（方案历史，带生效日）。旧记录的状态 / 时间 / 原因原样保留
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `dose_records_new` (" +
+                        "`date` TEXT NOT NULL, `slot` INTEGER NOT NULL, `status` TEXT NOT NULL, " +
+                        "`takenMinuteOfDay` INTEGER, `reason` TEXT, PRIMARY KEY(`date`, `slot`))"
+                )
+                db.execSQL(
+                    "INSERT INTO `dose_records_new` (`date`,`slot`,`status`,`takenMinuteOfDay`,`reason`) " +
+                        "SELECT `date`, 0, `status`, `takenMinuteOfDay`, `reason` FROM `dose_records`"
+                )
+                db.execSQL("DROP TABLE `dose_records`")
+                db.execSQL("ALTER TABLE `dose_records_new` RENAME TO `dose_records`")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `regimens` (" +
+                        "`effectiveFrom` TEXT NOT NULL, `drugName` TEXT NOT NULL, " +
+                        "`pills` INTEGER NOT NULL, `slotTimes` TEXT NOT NULL, PRIMARY KEY(`effectiveFrom`))"
+                )
+            }
+        }
+
         private fun build(context: Context): AppDb {
             System.loadLibrary("sqlcipher")
             return Room.databaseBuilder(context, AppDb::class.java, "tanglaile.db")
                 .openHelperFactory(SupportOpenHelperFactory(DbKey.get(context)))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
         }
     }
