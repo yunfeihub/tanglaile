@@ -393,18 +393,7 @@ fun CheckupPage(today: LocalDate) {
             }
         }
 
-        if (toast != null) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 18.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Ink)
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            ) {
-                Text(toast!!, fontSize = 11.5.sp, color = Color(0xFFF2F3EC))
-            }
-        }
+        ToastBar(toast)
     }
 
     if (showNext) {
@@ -473,14 +462,27 @@ private fun CheckupHome(
             val rec = records.firstOrNull { r ->
                 valuesByRecord[r.id].orEmpty().any { it.metricKey in keys && it.valueText.isNotBlank() }
             }
-            val date = rec?.let { runCatching { LocalDate.parse(it.date) }.getOrNull() }
-            Triple(g, date, date?.plusMonths(g.cycleMonths.toLong()))
+            g to rec?.let { runCatching { LocalDate.parse(it.date) }.getOrNull() }
         }
     }
 
     Column(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 14.dp)) {
-            Text("体检 · 随访", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 2.sp)
+        // 下次复查只在这里显示一次：标题即入口，点整块去改，不再单独占一张卡
+        Column(
+            Modifier.padding(start = 22.dp, end = 22.dp, top = 14.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onSetNext() }
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "体检 · 随访", modifier = Modifier.weight(1f),
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 2.sp
+                )
+                Text(
+                    if (nextDate == null) "去定" else "改",
+                    fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Sugar
+                )
+            }
             Spacer(Modifier.height(6.dp))
             Text(
                 if (nextDate != null) "下一站，${md(nextDate)}" else "下一站，还没定",
@@ -578,65 +580,25 @@ private fun CheckupHome(
             }
 
             Spacer(Modifier.height(12.dp))
-            Box(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
-                    .clickable { onSetNext() }
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            ) {
-                Column {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "下次复查", modifier = Modifier.weight(1f),
-                            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
-                        )
-                        Text(
-                            if (nextDate == null) "去定" else "改",
-                            fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Sugar
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    if (nextDate == null) {
-                        Text("还没定日子", fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
-                        Spacer(Modifier.height(3.dp))
-                        Text("定下来后，到那天早上 9 点提醒一次。", fontSize = 12.sp, color = Mid)
-                    } else {
-                        Text(md(nextDate), fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            if (nextItems.isNotBlank()) "要查：$nextItems" else "到那天早上 9 点提醒一次。",
-                            fontSize = 12.sp, color = Mid
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                     Text(
                         "项目 · 上次", modifier = Modifier.padding(top = 8.dp),
                         fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
                     )
-                    groupInfo.forEach { (g, last, due) ->
+                    groupInfo.forEach { (g, last) ->
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(g.label, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
-                                Spacer(Modifier.height(2.dp))
-                                Text("${g.cycleLabel}一次", fontSize = 11.sp, color = Mid)
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    if (last == null) "还没记录" else "上次 ${mdShort(last)}",
-                                    fontSize = 11.5.sp, color = Mid
-                                )
-                                if (last != null && due != null) {
-                                    Spacer(Modifier.height(2.dp))
-                                    Text("下次约 $due", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
-                                }
-                            }
+                            Text(
+                                g.label, modifier = Modifier.weight(1f),
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink
+                            )
+                            Text(
+                                if (last == null) "还没记录" else "上次 ${mdShort(last)}",
+                                fontSize = 11.5.sp, color = Mid
+                            )
                         }
                     }
                 }

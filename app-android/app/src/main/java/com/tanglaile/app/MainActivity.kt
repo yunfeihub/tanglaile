@@ -15,6 +15,20 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +37,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -68,9 +83,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -390,47 +408,61 @@ fun App() {
     }.collectAsState(initial = emptyList())
     val recMap = records.associateBy { LocalDate.parse(it.date) }
 
+    // 报告页用 -1 当页面键：点报告 = 文书从纸上落下；切 tab = 顺着 tab 的方向轻推一下
+    val pageKey = if (showReport) -1 else tab
+
     Column(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         Box(Modifier.weight(1f)) {
-            if (showReport) {
-                ReportPage(
-                    today = today, startDate = startDate, dao = dao,
-                    onClose = { showReport = false }
-                )
-            } else if (tab == 1) {
-                RecordPage(
-                    today = today, startDate = startDate, shown = shown,
-                    canPrev = canPrev, canNext = canNext,
-                    onPrev = { shown = shown.minusMonths(1) },
-                    onNext = { shown = shown.plusMonths(1) },
-                    recMap = recMap, dao = dao, scope = scope
-                )
-            } else if (tab == 2) {
-                CheckupPage(today = today)
-            } else if (tab == 3) {
-                AnalysisPage(
-                    today = today, startDate = startDate, floorDate = floorDate, shown = shown,
-                    canPrev = canPrev, canNext = canNext,
-                    onPrev = { shown = shown.minusMonths(1) },
-                    onNext = { shown = shown.plusMonths(1) },
-                    recMap = recMap,
-                    onOpenReport = { showReport = true }
-                )
-            } else if (tab == 4) {
-                MinePage(
-                    today = today, dao = dao, scope = scope,
-                    onImported = { startDate = Meta.startDate(context) }
-                )
-            } else {
-                TodayPage(
-                    today = today, startDate = startDate, floorDate = floorDate, shown = shown, curMonth = curMonth,
-                    canPrev = canPrev, canNext = canNext,
-                    onPrev = { shown = shown.minusMonths(1) },
-                    onNext = { shown = shown.plusMonths(1) },
-                    recMap = recMap, dao = dao, scope = scope,
-                    onOpenAnalysis = { tab = 3 },
-                    onOpenCheckup = { tab = 2 }
-                )
+            AnimatedContent(
+                targetState = pageKey,
+                transitionSpec = {
+                    if (targetState == -1 || initialState == -1) {
+                        (fadeIn(tween(240, delayMillis = 40), initialAlpha = 0f) +
+                            scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.985f)) togetherWith
+                            fadeOut(tween(120))
+                    } else {
+                        val dir = if (targetState > initialState) 1 else -1
+                        (fadeIn(tween(200)) + slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 20 * dir }) togetherWith
+                            (fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { -it / 20 * dir })
+                    }
+                },
+                label = "page"
+            ) { key ->
+                when (key) {
+                    -1 -> ReportPage(
+                        today = today, startDate = startDate, dao = dao,
+                        onClose = { showReport = false }
+                    )
+                    1 -> RecordPage(
+                        today = today, startDate = startDate, shown = shown,
+                        canPrev = canPrev, canNext = canNext,
+                        onPrev = { shown = shown.minusMonths(1) },
+                        onNext = { shown = shown.plusMonths(1) },
+                        recMap = recMap, dao = dao, scope = scope
+                    )
+                    2 -> CheckupPage(today = today)
+                    3 -> AnalysisPage(
+                        today = today, startDate = startDate, floorDate = floorDate, shown = shown,
+                        canPrev = canPrev, canNext = canNext,
+                        onPrev = { shown = shown.minusMonths(1) },
+                        onNext = { shown = shown.plusMonths(1) },
+                        recMap = recMap,
+                        onOpenReport = { showReport = true }
+                    )
+                    4 -> MinePage(
+                        today = today, dao = dao, scope = scope,
+                        onImported = { startDate = Meta.startDate(context) }
+                    )
+                    else -> TodayPage(
+                        today = today, startDate = startDate, floorDate = floorDate, shown = shown, curMonth = curMonth,
+                        canPrev = canPrev, canNext = canNext,
+                        onPrev = { shown = shown.minusMonths(1) },
+                        onNext = { shown = shown.plusMonths(1) },
+                        recMap = recMap, dao = dao, scope = scope,
+                        onOpenAnalysis = { tab = 3 },
+                        onOpenCheckup = { tab = 2 }
+                    )
+                }
             }
         }
         if (!showReport) TabBar(selected = tab, onSelect = { tab = it })
@@ -456,10 +488,13 @@ private fun TodayPage(
     onOpenCheckup: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     var showUndo by remember { mutableStateOf(false) }
     val isCurrent = shown == curMonth
     val density = LocalDensity.current
     var drag by remember { mutableStateOf(0f) }
+    // 打卡后今天格的章盖下去一次；0 = 还没打过，进页面不播
+    var cellPop by remember { mutableIntStateOf(0) }
 
     val planMinute = Meta.planMinute(context)
     val planText = Meta.planText(context)
@@ -589,20 +624,25 @@ private fun TodayPage(
                                                 status = statusFor(recMap[date], date, today, startDate),
                                                 isToday = isCurrent && date == today,
                                                 todayTimeLabel = takenAt?.format(TIME_FMT) ?: planText,
+                                                popKey = cellPop,
                                                 onTap = {
                                                     if (takenToday) showUndo = true
-                                                    else scope.launch(Dispatchers.IO) {
-                                                        val now = LocalTime.now()
-                                                        val minute = now.hour * 60 + now.minute
-                                                        val onTime = minute >= (planMinute - 120).coerceAtLeast(0) &&
-                                                            minute <= planMinute + 120
-                                                        dao.upsert(
-                                                            DoseRecord(
-                                                                date = today.toString(),
-                                                                status = if (onTime) "TAKEN" else "LATE",
-                                                                takenMinuteOfDay = minute
+                                                    else {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        cellPop++
+                                                        scope.launch(Dispatchers.IO) {
+                                                            val now = LocalTime.now()
+                                                            val minute = now.hour * 60 + now.minute
+                                                            val onTime = minute >= (planMinute - 120).coerceAtLeast(0) &&
+                                                                minute <= planMinute + 120
+                                                            dao.upsert(
+                                                                DoseRecord(
+                                                                    date = today.toString(),
+                                                                    status = if (onTime) "TAKEN" else "LATE",
+                                                                    takenMinuteOfDay = minute
+                                                                )
                                                             )
-                                                        )
+                                                        }
                                                     }
                                                 }
                                             )
@@ -1416,7 +1456,22 @@ internal fun SheetHandle() {
 }
 
 @Composable
-private fun Cell(day: Int, status: DStatus?, isToday: Boolean, todayTimeLabel: String, onTap: () -> Unit) {
+private fun Cell(
+    day: Int,
+    status: DStatus?,
+    isToday: Boolean,
+    todayTimeLabel: String,
+    popKey: Int,
+    onTap: () -> Unit
+) {
+    // 今天格打卡：章出现的那一刻才播压回（记录从库里回来晚于点击，不能按点击起播）
+    val pop = remember { Animatable(1f) }
+    LaunchedEffect(popKey, status) {
+        if (isToday && popKey > 0 && (status == DStatus.Taken || status == DStatus.Late)) {
+            pop.snapTo(1.45f)
+            pop.animateTo(1f, spring(dampingRatio = 0.5f, stiffness = 300f))
+        }
+    }
     val shape = RoundedCornerShape(if (isToday) 10.dp else 8.dp)
     Box(
         Modifier
@@ -1455,7 +1510,9 @@ private fun Cell(day: Int, status: DStatus?, isToday: Boolean, todayTimeLabel: S
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (status == DStatus.Taken || status == DStatus.Late) {
-                    Stamp(22.dp)
+                    Box(Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }) {
+                        Stamp(22.dp)
+                    }
                 } else {
                     Box(
                         Modifier
@@ -1835,18 +1892,7 @@ private fun MinePage(
             }
         }
 
-        if (toast != null) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 18.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Ink)
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            ) {
-                Text(toast!!, fontSize = 11.5.sp, color = Color(0xFFF2F3EC))
-            }
-        }
+        ToastBar(toast)
     }
 
     if (showExport) {
@@ -2206,6 +2252,28 @@ internal fun InkButton(text: String, enabled: Boolean = true, onClick: () -> Uni
         contentAlignment = Alignment.Center
     ) {
         Text(text, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0))
+    }
+}
+
+// 轻提示：淡入并从下往上抬一点；消失时反向。体检页与我的页共用同一个样式
+@Composable
+internal fun BoxScope.ToastBar(text: String?) {
+    var last by remember { mutableStateOf("") }
+    LaunchedEffect(text) { if (text != null) last = text }
+    AnimatedVisibility(
+        visible = text != null,
+        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp),
+        enter = fadeIn(tween(180)) + slideInVertically(tween(220, easing = FastOutSlowInEasing)) { it / 3 },
+        exit = fadeOut(tween(160)) + slideOutVertically(tween(200)) { it / 3 }
+    ) {
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(Ink)
+                .padding(horizontal = 14.dp, vertical = 8.dp)
+        ) {
+            Text(last, fontSize = 11.5.sp, color = Color(0xFFF2F3EC))
+        }
     }
 }
 
