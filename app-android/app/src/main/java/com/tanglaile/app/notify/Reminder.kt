@@ -137,9 +137,18 @@ object Reminder {
         }
     }
 
-    fun post(context: Context, dateIso: String, slot: Int) {
+    // titleOverride / contentOverride 只给「试发」用：按弹层里还没保存的文字发一条
+    fun post(
+        context: Context,
+        dateIso: String,
+        slot: Int,
+        titleOverride: String? = null,
+        contentOverride: String? = null,
+    ) {
         if (!notificationsGranted(context)) return
         ensureChannel(context)
+        val titleText = titleOverride ?: title(context)
+        val contentText = contentOverride ?: content(context)
         val open = PendingIntent.getActivity(
             context, 10,
             Intent(context, MainActivity::class.java),
@@ -160,9 +169,9 @@ object Reminder {
         )
         val n = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_dose)
-            .setContentTitle(title(context))
-            .setContentText(content(context))
-            .setStyle(NotificationCompat.BigTextStyle().bigText(content(context)))
+            .setContentTitle(titleText)
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setContentIntent(open)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

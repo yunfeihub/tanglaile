@@ -95,6 +95,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -2011,39 +2012,27 @@ private fun MinePage(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text("下次提醒 · $nextText", fontSize = 11.sp, color = Mid)
-                        Spacer(Modifier.height(6.dp))
-                        Text("「$notifTitle」", fontSize = 13.sp, color = Ink)
-                        Spacer(Modifier.height(2.dp))
-                        Text("「$notifContent」", fontSize = 12.sp, color = Mid)
-                        Spacer(Modifier.height(11.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(
-                                Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(9.dp))
-                                    .clickable { showReminder = true }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("改提醒文字", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
-                            }
-                            Box(
-                                Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(9.dp))
-                                    .clickable {
-                                        Reminder.post(context, today.toString(), 0)
-                                        toast = "已发一条测试提醒"
-                                    }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("发一条测试", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
-                            }
+                        Spacer(Modifier.height(8.dp))
+                        // 通知文字：只留一行标题作预览，改文字与试发都在弹层里
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { showReminder = true }
+                                .padding(vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("通知文字", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "「$notifTitle」",
+                                modifier = Modifier.weight(1f),
+                                fontSize = 11.sp, color = Mid,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.End
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("›", fontSize = 13.sp, color = Mid)
                         }
-                        Spacer(Modifier.height(6.dp))
                         // 一行状态：都放行就不再多解释，没开才用琥珀色提示去处理
                         Row(
                             Modifier.fillMaxWidth()
@@ -2219,6 +2208,7 @@ private fun MinePage(
                 showReminder = false
                 toast = "提醒文字已更新"
             },
+            onTest = { t, c -> Reminder.post(context, today.toString(), 0, t, c) },
             onDismiss = { showReminder = false }
         )
     }
@@ -2743,11 +2733,18 @@ private fun ReminderSheet(
     initialTitle: String,
     initialContent: String,
     onSave: (String, String) -> Unit,
+    onTest: (String, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var t by remember { mutableStateOf(initialTitle) }
     var c by remember { mutableStateOf(initialContent) }
     var error by remember { mutableStateOf<String?>(null) }
+    var sent by remember { mutableStateOf(false) }
+    fun check(): String? = when {
+        t.isBlank() -> "标题不能空着。"
+        c.isBlank() -> "内容不能空着。"
+        else -> null
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2773,13 +2770,27 @@ private fun ReminderSheet(
                 Spacer(Modifier.height(8.dp))
                 Text(error!!, fontSize = 12.5.sp, color = Miss)
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(4.dp))
+            // 试发用弹层里当前的文字，不要求先保存
+            Box(
+                Modifier.fillMaxWidth().clickable {
+                    error = check()
+                    if (error == null) {
+                        onTest(t.trim(), c.trim())
+                        sent = true
+                    }
+                }.padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("先发一条测试", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Sugar)
+            }
+            if (sent) {
+                Text("已发一条，看看通知栏。", modifier = Modifier.fillMaxWidth(), fontSize = 11.5.sp, color = Green, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(4.dp))
+            }
+            Spacer(Modifier.height(10.dp))
             InkButton("保存") {
-                error = when {
-                    t.isBlank() -> "标题不能空着。"
-                    c.isBlank() -> "内容不能空着。"
-                    else -> null
-                }
+                error = check()
                 if (error == null) onSave(t.trim(), c.trim())
             }
         }
