@@ -5,7 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 
-// 方案预设与成分：名称只做显示，说明书按成分；次数变化次日生效
+// 方案预设与成分：名称只做显示，说明书按成分；任何改动保存即当天生效
 class RegimenTest {
 
     private val today = LocalDate.of(2026, 11, 27)
@@ -59,10 +59,16 @@ class RegimenTest {
     }
 
     @Test
-    fun changeOfDoseCountTakesEffectTomorrow() {
-        assertEquals(today, effectiveFromFor(today, currentDoses = 1, newDoses = 1))
-        assertEquals(today, effectiveFromFor(today, currentDoses = 2, newDoses = 2))
-        assertEquals(today.plusDays(1), effectiveFromFor(today, currentDoses = 1, newDoses = 2))
-        assertEquals(today.plusDays(1), effectiveFromFor(today, currentDoses = 2, newDoses = 1))
+    fun sameDayRegimenRowAppliesToday() {
+        val regs = listOf(
+            Regimen("2026-11-01", "替拉依", 3, "1320", presetKey = PRESET_TLY, components = "TDF,3TC,EFV", slotPills = "3"),
+            Regimen(today.toString(), "齐拉依", 2, "600,1320", presetKey = PRESET_QLY, components = "AZT,3TC,EFV", slotPills = "2,2"),
+        )
+        // 次数变化当天写的那一行，当天就按它算
+        val plan = planAt(regs, today, 22 * 60)
+        assertEquals(2, plan.doses)
+        assertEquals(PRESET_QLY, plan.presetKey)
+        // 昨天仍按旧版，不追溯
+        assertEquals(1, planAt(regs, today.minusDays(1), 22 * 60).doses)
     }
 }

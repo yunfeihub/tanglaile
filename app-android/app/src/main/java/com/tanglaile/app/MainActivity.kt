@@ -126,7 +126,6 @@ import com.tanglaile.app.data.RegimenDao
 import com.tanglaile.app.data.RegimenPreset
 import com.tanglaile.app.data.Streak
 import com.tanglaile.app.data.componentsText
-import com.tanglaile.app.data.effectiveFromFor
 import com.tanglaile.app.data.presetFor
 import com.tanglaile.app.data.toPlan
 import com.tanglaile.app.data.checkedIn
@@ -219,7 +218,7 @@ class MainActivity : FragmentActivity() {
     }
 
     // 方案在库里：读出来再按每剂时间排提醒（主线程不碰数据库）；
-    // 今天和明天各按当天生效的方案排，次数变化次日生效时两天的提醒都不丢
+    // 今天和明天各按当天生效的方案排，今天剩下的剂与明天的新剂都不丢
     private fun scheduleReminders() {
         lifecycleScope.launch {
             val plans = withContext(Dispatchers.IO) {
@@ -443,12 +442,28 @@ fun App() {
             )
         }
     }
+    // 老版本把「次数变化」只得存成明天生效；现在规则是保存即当天生效。
+    // 见到只有明天那一版（旧版强制的待生效）就落到今天：只发生一次，之后保存都会清掉未来行
+    LaunchedEffect(regimens) {
+        val pendingRow = regimens.lastOrNull { it.effectiveFrom == today.plusDays(1).toString() }
+        if (pendingRow != null) {
+            withContext(Dispatchers.IO) {
+                regimenDao.deleteAfter(today.toString())
+                regimenDao.upsert(pendingRow.copy(effectiveFrom = today.toString()))
+                // 落到今天后按新方案重排今天 + 明天的提醒
+                val regs = regimenDao.all()
+                Reminder.schedule(
+                    context,
+                    listOf(
+                        planAt(regs, today, fallbackMinute),
+                        planAt(regs, today.plusDays(1), fallbackMinute)
+                    )
+                )
+            }
+        }
+    }
     val due = remember(regimens, fallbackMinute) { dueCounter(regimens, fallbackMinute) }
     val planToday = remember(regimens, fallbackMinute, today) { planAt(regimens, today, fallbackMinute) }
-    // 次数变化次日生效：明天的那一版先存着，今天仍按旧方案打卡
-    val pendingPlan = remember(regimens, fallbackMinute, today) {
-        regimens.firstOrNull { it.effectiveFrom == today.plusDays(1).toString() }?.toPlan(fallbackMinute)
-    }
     val curMonth = remember(today) { YearMonth.from(today) }
     // 月历下界与补记窗口对齐：最近 90 天、安装日、最早记录三者取最早
     val earliestIso by remember { dao.observeEarliest() }.collectAsState(initial = null)
@@ -516,7 +531,7 @@ fun App() {
                     )
                     4 -> MinePage(
                         today = today, dao = dao, regimenDao = regimenDao, plan = planToday,
-                        pending = pendingPlan, fallbackMinute = fallbackMinute, scope = scope,
+                        fallbackMinute = fallbackMinute, scope = scope,
                         onImported = { startDate = Meta.startDate(context) }
                     )
                     else -> TodayPage(
@@ -1869,7 +1884,6 @@ private fun MinePage(
     dao: DoseDao,
     regimenDao: RegimenDao,
     plan: Plan,
-    pending: Plan?,
     fallbackMinute: Int,
     scope: CoroutineScope,
     onImported: () -> Unit,
@@ -1960,8 +1974,7 @@ private fun MinePage(
                     .padding(horizontal = 18.dp)
                     .padding(top = 14.dp)
             ) {
-                // 我的方案：点开可以改药名、片数、一天几剂、每剂时间；
-                // 时间与片数当天生效，次数变化次日生效（存着的那一版在卡片上标出来）
+                // 我的方案：点开可以改药名、片数、一天几剂、每剂时间；保存即当天生效
                 Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
                         .clickable { showRegimen = true }
@@ -1986,13 +1999,6 @@ private fun MinePage(
                                 Text(plan.name, fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
                                 Spacer(Modifier.height(1.dp))
                                 Text(plan.summary(), fontSize = 12.sp, color = Mid)
-                                if (pending != null) {
-                                    Spacer(Modifier.height(5.dp))
-                                    Text(
-                                        "明天起 · ${pending.name} ${pending.summary()}",
-                                        fontSize = 12.sp, color = Sugar
-                                    )
-                                }
                             }
                         }
                     }
@@ -2214,16 +2220,14 @@ private fun MinePage(
     }
 
     if (showRegimen) {
-        // 已经有明天生效的版本时，弹层打开这一版：保存过的东西看得见
         RegimenSheet(
-            initial = pending ?: plan,
+            initial = plan,
             onSave = { key, name, comps, newPills, newTimes ->
                 scope.launch {
-                    // 时间、片数当天生效；次数变化从明天起，今天继续按旧方案打卡
+                    // 保存即当天生效：次数变化也一样，很多人换药当天才设置
                     val countChanged = newTimes.size != plan.doses
-                    val effective = effectiveFromFor(today, plan.doses, newTimes.size)
                     val reg = Regimen(
-                        effectiveFrom = effective.toString(),
+                        effectiveFrom = today.toString(),
                         drugName = name.trim().ifBlank { plan.name },
                         pills = newPills.firstOrNull() ?: 1,
                         slotTimes = newTimes.joinToString(","),
@@ -2233,9 +2237,9 @@ private fun MinePage(
                     )
                     withContext(Dispatchers.IO) {
                         // 更晚生效的旧草稿先清掉，再写这一版
-                        regimenDao.deleteAfter(effective.toString())
+                        regimenDao.deleteAfter(today.toString())
                         regimenDao.upsert(reg)
-                        // 今天按旧方案、明天按新方案各排一遍提醒，今天剩下的剂不能丢
+                        // 今天与明天各按当天生效的方案排一遍提醒
                         val regs = regimenDao.all()
                         Reminder.schedule(
                             context,
@@ -2248,7 +2252,7 @@ private fun MinePage(
                     notifyVersion++
                     showRegimen = false
                     toast = if (countChanged) {
-                        "方案已保存，明天起按 ${reg.drugName} 每天 ${newTimes.size} 次"
+                        "方案已更新，今天起每天 ${newTimes.size} 次"
                     } else {
                         "方案已更新，从今天起生效"
                     }
@@ -2336,7 +2340,7 @@ private fun RegimenSheet(
             Text("我的方案", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
             Spacer(Modifier.height(6.dp))
             Text(
-                "预设绑定次数和成分。时间、每剂片数可以改；次数变了从明天起生效。",
+                "预设绑定次数和成分。时间、每剂片数可以改；保存后立刻生效。",
                 fontSize = 13.sp, color = Mid, lineHeight = 20.sp
             )
             Spacer(Modifier.height(14.dp))

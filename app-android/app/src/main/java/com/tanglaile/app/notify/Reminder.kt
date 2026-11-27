@@ -86,7 +86,7 @@ object Reminder {
     }
 
     // 每一剂各排一个闹钟；plans = 今天、明天各按当天生效的方案。
-    // 次数变化次日生效时，今天的旧提醒和明天的新提醒都要在，不能互相覆盖。
+    // 今天与明天的提醒都要在，不能互相覆盖。
     // 幂等：同一 (日偏移, 剂次) 覆盖同一个 PendingIntent；没排到的槽位取消。
     fun schedule(context: Context, plans: List<Plan>) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return

@@ -102,7 +102,3 @@ fun planAt(regimens: List<Regimen>, date: LocalDate, fallbackMinute: Int): Plan 
 // 统计与界面共用：某一天应服几剂
 fun dueCounter(regimens: List<Regimen>, fallbackMinute: Int): (LocalDate) -> Int =
     { d -> planAt(regimens, d, fallbackMinute).doses }
-
-// 方案保存的生效日：次数不变当天生效；次数变了从明天起，今天继续按旧方案打卡
-fun effectiveFromFor(today: LocalDate, currentDoses: Int, newDoses: Int): LocalDate =
-    if (newDoses == currentDoses) today else today.plusDays(1)
