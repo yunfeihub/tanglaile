@@ -1893,12 +1893,8 @@ private fun MinePage(
     val exactOn = remember(resumeTick) { exactAlarmOk(context) }
     val batteryOn = remember(resumeTick) { batteryOk(context) }
     val lockOn = remember(resumeTick, lockTick) { AppLock.enabled(context) }
-    val setupHint = when {
-        !exactOn && !batteryOn -> "精确闹钟和电池优化没开，可能晚到"
-        !exactOn -> "精确闹钟没开，可能晚几分钟"
-        !batteryOn -> "电池优化没关，后台可能压住提醒"
-        else -> "都已放行，提醒会更准"
-    }
+    // 系统设置只在有问题时占一行；详情都在弹层里（渐进式披露）
+    val setupIssues = (if (exactOn) 0 else 1) + (if (batteryOn) 0 else 1)
 
     LaunchedEffect(toast) {
         if (toast != null) {
@@ -2009,16 +2005,9 @@ private fun MinePage(
                 ) {
                     Column {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("提醒", modifier = Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Black, color = Ink)
-                            Text(
-                                plan.times.joinToString(" / ") { slotTimeText(it) },
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(14.dp))
-                                    .clickable { showRegimen = true }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                                fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Ink
-                            )
+                            Text("提醒", modifier = Modifier.weight(1f), fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            // 提醒时间就是方案里的每剂时间：只在方案卡改，这里不重复放时间入口
+                            Text("按方案时间", fontSize = 11.sp, color = Mid)
                         }
                         Spacer(Modifier.height(4.dp))
                         Text("下次提醒 · $nextText", fontSize = 11.sp, color = Mid)
@@ -2055,27 +2044,22 @@ private fun MinePage(
                             }
                         }
                         Spacer(Modifier.height(6.dp))
+                        // 一行状态：都放行就不再多解释，没开才用琥珀色提示去处理
                         Row(
                             Modifier.fillMaxWidth()
                                 .clip(RoundedCornerShape(9.dp))
                                 .clickable { showSetup = true }
-                                .padding(vertical = 6.dp),
+                                .padding(vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("准点与后台", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Ink)
-                                Spacer(Modifier.height(1.dp))
-                                Text(setupHint, fontSize = 11.sp, color = Mid)
-                            }
-                            Spacer(Modifier.width(10.dp))
+                            Text("准点与后台", modifier = Modifier.weight(1f), fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Ink)
                             Text(
-                                "去设置",
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .border(1.dp, Color(0x331D1D1A), RoundedCornerShape(14.dp))
-                                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                                fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Ink
+                                if (setupIssues == 0) "都放行" else "有 $setupIssues 项没开",
+                                fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                                color = if (setupIssues == 0) Green else Sugar
                             )
+                            Spacer(Modifier.width(6.dp))
+                            Text("›", fontSize = 13.sp, color = Mid)
                         }
                     }
                 }
@@ -2122,54 +2106,43 @@ private fun MinePage(
                             }
                         }
                         Spacer(Modifier.height(8.dp))
-                        Text("$count 条记录 · 只在本机", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
+                        Text("$count 条记录 · 只在本机 · 0 条上传", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
                     }
                 }
 
-                // 隐私与账号
+                // 应用锁：常驻只有这一行，点开去改
                 Spacer(Modifier.height(12.dp))
                 Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .clickable { showLockSheet = true }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
-                    Column {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { showLockSheet = true }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("应用锁", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    if (lockOn) "已开启 · 冷启动和离开 1 分钟后要解锁"
-                                    else "关 · 打开就锁，挡住借手机的手滑",
-                                    fontSize = 11.sp, color = Mid
-                                )
-                            }
-                            Text(if (lockOn) "已开" else "未开", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (lockOn) Green else Mid)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("应用锁", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                if (lockOn) "已开启 · 冷启动和离开 1 分钟后要解锁"
+                                else "关 · 打开就锁，挡住借手机的手滑",
+                                fontSize = 11.sp, color = Mid
+                            )
                         }
-                        Spacer(Modifier.height(8.dp))
-                        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("上传与账号", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
-                                Spacer(Modifier.height(2.dp))
-                                Text("无账号 · 无云端 · 0 条上传", fontSize = 11.sp, color = Mid)
-                            }
-                            Text("0 B", fontSize = 11.sp, color = Mid)
-                        }
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            "数据在本机加密存储。卸载即删除，请定期导出备份。",
-                            fontSize = 11.sp, color = Mid, lineHeight = 17.sp
+                            if (lockOn) "已开 ›" else "未开 ›",
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                            color = if (lockOn) Green else Mid
                         )
                     }
                 }
 
                 Spacer(Modifier.height(14.dp))
+                Text(
+                    "无账号 · 无云端 · 数据加密在这台手机里，卸载即删除。",
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    fontSize = 10.5.sp, color = Mid, lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(8.dp))
                 Text(
                     "U=U · 病载检测不到，就不会通过性行为传染。按时吃糖，是为了这件事。",
                     modifier = Modifier.padding(horizontal = 4.dp),
