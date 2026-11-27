@@ -36,7 +36,12 @@ class ReminderReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             runCatching {
                 val regimens = AppDb.get(app).regimenDao().all()
-                Reminder.schedule(app, planAt(regimens, LocalDate.now(), Meta.planMinute(app)))
+                val fb = Meta.planMinute(app)
+                val now = LocalDate.now()
+                Reminder.schedule(
+                    app,
+                    listOf(planAt(regimens, now, fb), planAt(regimens, now.plusDays(1), fb))
+                )
             }
             CheckupReminder.schedule(app)
             pending.finish()

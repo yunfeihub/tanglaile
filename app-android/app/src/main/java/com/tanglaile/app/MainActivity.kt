@@ -217,14 +217,18 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    // 方案在库里：读出来再按每剂时间排提醒（主线程不碰数据库）
+    // 方案在库里：读出来再按每剂时间排提醒（主线程不碰数据库）；
+    // 今天和明天各按当天生效的方案排，次数变化次日生效时两天的提醒都不丢
     private fun scheduleReminders() {
         lifecycleScope.launch {
-            val plan = withContext(Dispatchers.IO) {
+            val plans = withContext(Dispatchers.IO) {
                 val db = AppDb.get(this@MainActivity)
-                planAt(db.regimenDao().all(), LocalDate.now(), Meta.planMinute(this@MainActivity))
+                val regimens = db.regimenDao().all()
+                val fb = Meta.planMinute(this@MainActivity)
+                val now = LocalDate.now()
+                listOf(planAt(regimens, now, fb), planAt(regimens, now.plusDays(1), fb))
             }
-            Reminder.schedule(this@MainActivity, plan)
+            Reminder.schedule(this@MainActivity, plans)
             CheckupReminder.schedule(this@MainActivity)
         }
     }
@@ -440,6 +444,10 @@ fun App() {
     }
     val due = remember(regimens, fallbackMinute) { dueCounter(regimens, fallbackMinute) }
     val planToday = remember(regimens, fallbackMinute, today) { planAt(regimens, today, fallbackMinute) }
+    // 次数变化次日生效：明天的那一版先存着，今天仍按旧方案打卡
+    val pendingPlan = remember(regimens, fallbackMinute, today) {
+        regimens.firstOrNull { it.effectiveFrom == today.plusDays(1).toString() }?.toPlan(fallbackMinute)
+    }
     val curMonth = remember(today) { YearMonth.from(today) }
     // 月历下界与补记窗口对齐：最近 90 天、安装日、最早记录三者取最早
     val earliestIso by remember { dao.observeEarliest() }.collectAsState(initial = null)
@@ -507,7 +515,7 @@ fun App() {
                     )
                     4 -> MinePage(
                         today = today, dao = dao, regimenDao = regimenDao, plan = planToday,
-                        fallbackMinute = fallbackMinute, scope = scope,
+                        pending = pendingPlan, fallbackMinute = fallbackMinute, scope = scope,
                         onImported = { startDate = Meta.startDate(context) }
                     )
                     else -> TodayPage(
@@ -1860,6 +1868,7 @@ private fun MinePage(
     dao: DoseDao,
     regimenDao: RegimenDao,
     plan: Plan,
+    pending: Plan?,
     fallbackMinute: Int,
     scope: CoroutineScope,
     onImported: () -> Unit,
@@ -1954,7 +1963,8 @@ private fun MinePage(
                     .padding(horizontal = 18.dp)
                     .padding(top = 14.dp)
             ) {
-                // 我的方案：点开可以改药名、片数、一天几剂、每剂时间；改动从今天起生效
+                // 我的方案：点开可以改药名、片数、一天几剂、每剂时间；
+                // 时间与片数当天生效，次数变化次日生效（存着的那一版在卡片上标出来）
                 Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
                         .clickable { showRegimen = true }
@@ -1979,6 +1989,13 @@ private fun MinePage(
                                 Text(plan.name, fontSize = 16.sp, fontWeight = FontWeight.Black, color = Ink)
                                 Spacer(Modifier.height(1.dp))
                                 Text(plan.summary(), fontSize = 12.sp, color = Mid)
+                                if (pending != null) {
+                                    Spacer(Modifier.height(5.dp))
+                                    Text(
+                                        "明天起 · ${pending.name} ${pending.summary()}",
+                                        fontSize = 12.sp, color = Sugar
+                                    )
+                                }
                             }
                         }
                     }
@@ -2234,8 +2251,9 @@ private fun MinePage(
     }
 
     if (showRegimen) {
+        // 已经有明天生效的版本时，弹层打开这一版：保存过的东西看得见
         RegimenSheet(
-            initial = plan,
+            initial = pending ?: plan,
             onSave = { key, name, comps, newPills, newTimes ->
                 scope.launch {
                     // 时间、片数当天生效；次数变化从明天起，今天继续按旧方案打卡
@@ -2250,11 +2268,27 @@ private fun MinePage(
                         components = comps.joinToString(","),
                         slotPills = newPills.joinToString(",")
                     )
-                    withContext(Dispatchers.IO) { regimenDao.upsert(reg) }
-                    Reminder.schedule(context, reg.toPlan(fallbackMinute))
+                    withContext(Dispatchers.IO) {
+                        // 更晚生效的旧草稿先清掉，再写这一版
+                        regimenDao.deleteAfter(effective.toString())
+                        regimenDao.upsert(reg)
+                        // 今天按旧方案、明天按新方案各排一遍提醒，今天剩下的剂不能丢
+                        val regs = regimenDao.all()
+                        Reminder.schedule(
+                            context,
+                            listOf(
+                                planAt(regs, today, fallbackMinute),
+                                planAt(regs, today.plusDays(1), fallbackMinute)
+                            )
+                        )
+                    }
                     notifyVersion++
                     showRegimen = false
-                    toast = if (countChanged) "方案已保存，明天起按新的次数" else "方案已更新，从今天起生效"
+                    toast = if (countChanged) {
+                        "方案已保存，明天起按 ${reg.drugName} 每天 ${newTimes.size} 次"
+                    } else {
+                        "方案已更新，从今天起生效"
+                    }
                 }
             },
             onDismiss = { showRegimen = false }

@@ -85,11 +85,11 @@ object Reminder {
         return "$prefix %02d:%02d".format(next.hour, next.minute)
     }
 
-    // 每一剂各排一个闹钟；精确权限不可用时退化为允许待机的非精确闹钟。
-    // 幂等：同剂次覆盖同一个 PendingIntent；剂数变少时取消多余的。
-    fun schedule(context: Context, plan: Plan) {
+    // 每一剂各排一个闹钟；plans = 今天、明天各按当天生效的方案。
+    // 次数变化次日生效时，今天的旧提醒和明天的新提醒都要在，不能互相覆盖。
+    // 幂等：同一 (日偏移, 剂次) 覆盖同一个 PendingIntent；没排到的槽位取消。
+    fun schedule(context: Context, plans: List<Plan>) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
-        if (plan.times.isEmpty()) return
         val zone = ZoneId.systemDefault()
         val exact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
         val show = PendingIntent.getActivity(
@@ -97,29 +97,39 @@ object Reminder {
             Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        plan.times.forEachIndexed { slot, minute ->
-            val next = nextFor(minute)
-            val intent = Intent(context, ReminderReceiver::class.java).apply {
-                action = ACTION_REMIND
-                putExtra(EXTRA_DATE, next.toLocalDate().toString())
-                putExtra(EXTRA_SLOT, slot)
-            }
-            val pi = PendingIntent.getBroadcast(
-                context, 21 + slot, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val at = next.atZone(zone).toInstant().toEpochMilli()
-            if (exact) {
-                // 闹钟式精确闹钟：MIUI 的 Greeze 会按住普通精确闹钟（日志 cached alarm!），
-                // 闹钟式让系统把它当用户可见闹钟处理，后台冻结时也更可靠
-                am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi)
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        val now = LocalDateTime.now()
+        val today = now.toLocalDate()
+        val used = mutableSetOf<Int>()
+        for ((dayOffset, plan) in plans.take(2).withIndex()) {
+            for ((slot, minute) in plan.times.withIndex()) {
+                val at = today.plusDays(dayOffset.toLong()).atTime(minute / 60, minute % 60)
+                // 今天已经过的时间不排：旧的会在下面被取消
+                if (!at.isAfter(now)) continue
+                val rc = 21 + dayOffset * MAX_SLOTS + slot
+                used += rc
+                val intent = Intent(context, ReminderReceiver::class.java).apply {
+                    action = ACTION_REMIND
+                    putExtra(EXTRA_DATE, at.toLocalDate().toString())
+                    putExtra(EXTRA_SLOT, slot)
+                }
+                val pi = PendingIntent.getBroadcast(
+                    context, rc, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val millis = at.atZone(zone).toInstant().toEpochMilli()
+                if (exact) {
+                    // 闹钟式精确闹钟：MIUI 的 Greeze 会按住普通精确闹钟（日志 cached alarm!），
+                    // 闹钟式让系统把它当用户可见闹钟处理，后台冻结时也更可靠
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(millis, show), pi)
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, millis, pi)
+                }
             }
         }
-        for (slot in plan.times.size until MAX_SLOTS) {
+        for (rc in 21 until 21 + 2 * MAX_SLOTS) {
+            if (rc in used) continue
             val old = PendingIntent.getBroadcast(
-                context, 21 + slot,
+                context, rc,
                 Intent(context, ReminderReceiver::class.java).setAction(ACTION_REMIND),
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
             )

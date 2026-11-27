@@ -51,6 +51,10 @@ interface RegimenDao {
     @Upsert
     suspend fun upsert(regimen: Regimen)
 
+    // 保存新方案时清掉它之后的待生效版本，避免被旧草稿继续覆盖
+    @Query("DELETE FROM regimens WHERE effectiveFrom > :date")
+    suspend fun deleteAfter(date: String)
+
     @Query("DELETE FROM regimens")
     suspend fun deleteAll()
 
