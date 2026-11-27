@@ -102,3 +102,9 @@ fun planAt(regimens: List<Regimen>, date: LocalDate, fallbackMinute: Int): Plan 
 // 统计与界面共用：某一天应服几剂
 fun dueCounter(regimens: List<Regimen>, fallbackMinute: Int): (LocalDate) -> Int =
     { d -> planAt(regimens, d, fallbackMinute).doses }
+
+// 点今天格该记哪一剂：在没记的剂里取计划时间离现在最近的那一剂（一样近取早的）。
+// 返回 null 表示今天都记过了。早于计划 2 小时以上不许记，由界面负责拦下。
+fun pickDoseSlot(nowMinute: Int, times: List<Int>, recordedSlots: Set<Int>): Int? =
+    times.indices.filter { it !in recordedSlots }
+        .minWithOrNull(compareBy({ kotlin.math.abs(times[it] - nowMinute) }, { times[it] }))

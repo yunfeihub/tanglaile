@@ -59,6 +59,21 @@ class RegimenTest {
     }
 
     @Test
+    fun tapPicksNearestUnrecordedDose() {
+        val times = listOf(10 * 60, 22 * 60)
+        // 早上、中午都更靠近上午那剂；晚上更靠近晚间那剂
+        assertEquals(0, pickDoseSlot(8 * 60, times, emptySet()))
+        assertEquals(0, pickDoseSlot(13 * 60, times, emptySet()))
+        assertEquals(1, pickDoseSlot(21 * 60 + 30, times, emptySet()))
+        // 上午记了就只剩晚间
+        assertEquals(1, pickDoseSlot(13 * 60, times, setOf(0)))
+        // 都记过返回 null
+        assertEquals(null, pickDoseSlot(13 * 60, times, setOf(0, 1)))
+        // 一样近取早的
+        assertEquals(0, pickDoseSlot(11 * 60, listOf(10 * 60, 12 * 60), emptySet()))
+    }
+
+    @Test
     fun sameDayRegimenRowAppliesToday() {
         val regs = listOf(
             Regimen("2026-11-01", "替拉依", 3, "1320", presetKey = PRESET_TLY, components = "TDF,3TC,EFV", slotPills = "3"),

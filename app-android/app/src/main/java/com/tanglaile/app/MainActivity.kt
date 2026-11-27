@@ -133,6 +133,7 @@ import com.tanglaile.app.data.countPeriod
 import com.tanglaile.app.data.dayStateFor
 import com.tanglaile.app.data.dueCounter
 import com.tanglaile.app.data.longestStreak
+import com.tanglaile.app.data.pickDoseSlot
 import com.tanglaile.app.data.planAt
 import com.tanglaile.app.data.reasonCounts
 import com.tanglaile.app.data.slotLabel
@@ -539,7 +540,9 @@ fun App() {
                         canPrev = canPrev, canNext = canNext,
                         onPrev = { shown = shown.minusMonths(1) },
                         onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap, plan = planToday, due = due, dao = dao, scope = scope,
+                        recMap = recMap, plan = planToday, due = due,
+                        planFor = { d -> planAt(regimens, d, fallbackMinute) },
+                        dao = dao, scope = scope,
                         onOpenAnalysis = { tab = 3 },
                         onOpenCheckup = { tab = 2 }
                     )
@@ -565,6 +568,7 @@ private fun TodayPage(
     recMap: Map<LocalDate, List<DoseRecord>>,
     plan: Plan,
     due: (LocalDate) -> Int,
+    planFor: (LocalDate) -> Plan,
     dao: DoseDao,
     scope: CoroutineScope,
     onOpenAnalysis: () -> Unit,
@@ -574,6 +578,13 @@ private fun TodayPage(
     val haptic = LocalHapticFeedback.current
     var undoSlot by remember { mutableStateOf<Int?>(null) }
     var showDoses by remember { mutableStateOf(false) }
+    var toast by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(toast) {
+        if (toast != null) {
+            delay(3500)
+            toast = null
+        }
+    }
     val isCurrent = shown == curMonth
     val density = LocalDensity.current
     var drag by remember { mutableStateOf(0f) }
@@ -614,6 +625,60 @@ private fun TodayPage(
         }
     }
 
+    // 早上补昨天最后一剂：真实吃药时间不知道，按该剂的准点记
+    fun markYesterday(slot: Int) {
+        val y = today.minusDays(1)
+        val t = planFor(y).times.getOrNull(slot) ?: 0
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        scopeIO.launch(Dispatchers.IO) {
+            dao.upsert(DoseRecord(y.toString(), slot, "TAKEN", t))
+        }
+        toast = "补在昨天 ${slotTimeText(t)}"
+    }
+
+    val nowMinute = LocalTime.now().let { it.hour * 60 + it.minute }
+    val recordedSlots = todayRecs.map { it.slot }.toSet()
+    // 点格该记哪一剂：没记的剂里离现在最近的那剂
+    val pickSlot = if (!single && !takenToday) pickDoseSlot(nowMinute, plan.times, recordedSlots) else null
+    // 多剂：还没到今天第一剂的时间、昨天最后一剂又没记，点格默认补昨天
+    val yesterdaySlot = if (!single && isCurrent && !takenToday &&
+        nowMinute < (plan.times.firstOrNull() ?: 0)
+    ) {
+        val y = today.minusDays(1)
+        val yp = planFor(y)
+        val last = yp.doses - 1
+        val rec = recMap[y].orEmpty().firstOrNull { it.slot == last }
+        if (yp.doses > 0 && !y.isBefore(startDate) && rec?.status != "TAKEN" && rec?.status != "LATE") last else null
+    } else null
+
+    // 抬头下那一行：每剂事实 + 下一剂的倒计时；昨天没记就先报昨天
+    fun statusLine(): String {
+        val ys = yesterdaySlot
+        if (ys != null) {
+            return "昨天 ${slotTimeText(planFor(today.minusDays(1)).times[ys])} 没记，点格子补上"
+        }
+        return (0 until plan.doses).joinToString(" · ") { slot ->
+            val rec = todayRecs.firstOrNull { it.slot == slot }
+            val t = plan.times[slot]
+            val taken = rec?.status == "TAKEN" || rec?.status == "LATE"
+            when {
+                taken -> "${slotPart(t)} ✓ " +
+                    (rec?.takenMinuteOfDay?.let { "%02d:%02d".format(it / 60, it % 60) } ?: "已记")
+                slot == pickSlot && t > nowMinute -> {
+                    val mins = t - nowMinute
+                    "${slotPart(t)} ${slotTimeText(t)} 还有 " + if (mins <= 90) "$mins 分钟" else "${mins / 60} 小时"
+                }
+                t < nowMinute -> "${slotPart(t)} ${slotTimeText(t)} 过点了"
+                else -> "${slotPart(t)} ${slotTimeText(t)}"
+            }
+        }
+    }
+
+    // 早于计划 2 小时以上不许记：没有真实发生的事，别替用户编
+    fun blockedHint(t: Int) {
+        toast = "离 ${slotLabel(t)} 还早，先别记；漏了去记录页补记。"
+    }
+
     val days = shown.lengthOfMonth()
     val offset = shown.atDay(1).dayOfWeek.value % 7
     val rows = ((offset + days) + 6) / 7
@@ -626,6 +691,8 @@ private fun TodayPage(
         else -> "${stats.missed} 剂漏服"
     }
 
+    // 轻提示浮在页面底部：推断替用户做了决定，就要说清记了哪一剂
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.weight(1f)) {
             Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 12.dp)) {
@@ -667,20 +734,37 @@ private fun TodayPage(
                         fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink
                     )
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        when {
-                            single && takenToday -> "${slotTakenAt(0)?.format(TIME_FMT)} 记录，点 ${today.dayOfMonth} 号那格可以撤销。"
-                            single && minutesToNext != null && minutesToNext >= 0 -> "还有 $minutesToNext 分钟。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
-                            single -> "过点了。点 ${today.dayOfMonth} 号那格，把糖补上。"
-                            takenToday -> "每剂都点了章。点今天的格子可以逐剂撤销。"
-                            nextSlot != null && minutesToNext != null && minutesToNext >= 0 ->
-                                "下一剂${slotLabel(plan.times[nextSlot])}，还有 $minutesToNext 分钟。"
-                            nextSlot != null ->
-                                "下一剂${slotLabel(plan.times[nextSlot])} 过点了，在下面补上。"
-                            else -> "点今天的格子，把这一剂补上。"
-                        },
-                        fontSize = 13.sp, color = Mid
-                    )
+                    if (single) {
+                        Text(
+                            when {
+                                takenToday -> "${slotTakenAt(0)?.format(TIME_FMT)} 记录，点 ${today.dayOfMonth} 号那格可以撤销。"
+                                minutesToNext != null && minutesToNext >= 0 -> "还有 $minutesToNext 分钟。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
+                                else -> "过点了。点 ${today.dayOfMonth} 号那格，把糖补上。"
+                            },
+                            fontSize = 13.sp, color = Mid
+                        )
+                    } else {
+                        // 多剂：一行装下每剂事实与倒计时；点开是更正 / 撤销面板
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showDoses = true
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                statusLine(), modifier = Modifier.weight(1f),
+                                fontSize = 13.sp, color = Mid,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("›", fontSize = 13.sp, color = Mid)
+                        }
+                    }
                 } else {
                     Text(
                         if (stats.due == 0) "${MONTH_NAMES[shown.monthValue - 1]}：没有记录"
@@ -693,25 +777,6 @@ private fun TodayPage(
                         else "漏服 ${stats.missed} 剂 · 延迟 ${stats.late} 剂。改记录去记录页。",
                         fontSize = 13.sp, color = Mid
                     )
-                }
-            }
-
-            if (isCurrent && !single) {
-                Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp)) {
-                    for (slot in 0 until plan.doses) {
-                        val rec = todayRecs.firstOrNull { it.slot == slot }
-                        DoseRow(
-                            label = slotPart(plan.times[slot]),
-                            timeText = plan.timeText(slot),
-                            pillText = plan.pillText(slot),
-                            rec = rec,
-                            onClick = {
-                                if (rec?.status == "TAKEN" || rec?.status == "LATE") undoSlot = slot
-                                else markDose(slot)
-                            }
-                        )
-                        if (slot != plan.doses - 1) Spacer(Modifier.height(8.dp))
-                    }
                 }
             }
 
@@ -775,10 +840,27 @@ private fun TodayPage(
                                                 popKey = cellPop,
                                                 onTap = {
                                                     if (single) {
-                                                        if (takenToday) undoSlot = 0 else markDose(0)
+                                                        when {
+                                                            takenToday -> undoSlot = 0
+                                                            plan.times[0] - nowMinute > 120 -> blockedHint(plan.times[0])
+                                                            else -> markDose(0)
+                                                        }
                                                     } else {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        showDoses = true
+                                                        val ys = yesterdaySlot
+                                                        val slot = pickSlot
+                                                        when {
+                                                            takenToday -> {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                showDoses = true
+                                                            }
+                                                            ys != null -> markYesterday(ys)
+                                                            slot == null -> showDoses = true
+                                                            plan.times[slot] - nowMinute > 120 -> blockedHint(plan.times[slot])
+                                                            else -> {
+                                                                markDose(slot)
+                                                                toast = "已记${slotPart(plan.times[slot])}那剂"
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             )
@@ -869,6 +951,8 @@ private fun TodayPage(
             }
         }
         Spacer(Modifier.height(10.dp))
+    }
+    ToastBar(toast)
     }
 
     undoSlot?.let { slot ->
@@ -1431,12 +1515,12 @@ private fun RecordPage(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .clickable {
-                        val yesterday = today.minusDays(1)
-                        val recs = recMap[yesterday].orEmpty()
-                        val slot = (0 until planFor(yesterday).doses).firstOrNull { i ->
+                        // 从今天开：常补的是今天几小时前那剂；更早的日子用弹层顶部 ‹ › 往前翻
+                        val recs = recMap[today].orEmpty()
+                        val slot = (0 until planFor(today).doses).firstOrNull { i ->
                             recs.none { it.slot == i }
                         } ?: 0
-                        edit = yesterday to slot
+                        edit = today to slot
                     }
                     .drawBehind {
                         drawRoundRect(
@@ -1483,13 +1567,15 @@ private fun RecordPage(
             },
             onSlot = { s -> edit = d to s },
             onApply = { status, reason ->
+                // 补记记不清真实钟点：按时记准点，晚记超窗多一分钟；漏不记时间
+                val slotTime = planFor(d).times.getOrNull(slot) ?: 0
+                val minute = when (status) {
+                    "TAKEN" -> slotTime
+                    "LATE" -> (slotTime + 121).coerceAtMost(1439)
+                    else -> null
+                }
                 scope.launch(Dispatchers.IO) {
-                    dao.upsert(
-                        DoseRecord(
-                            date = d.toString(), slot = slot, status = status,
-                            takenMinuteOfDay = null, reason = reason
-                        )
-                    )
+                    dao.upsert(DoseRecord(d.toString(), slot, status, minute, reason))
                 }
                 edit = null
             },
