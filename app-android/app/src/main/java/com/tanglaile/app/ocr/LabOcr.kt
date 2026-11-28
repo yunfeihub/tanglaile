@@ -12,6 +12,7 @@ import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.tanglaile.app.data.Metric
+import com.tanglaile.app.data.MetricGroup
 import com.tanglaile.app.data.MetricKind
 import com.tanglaile.app.data.Metrics
 import java.io.File
@@ -190,7 +191,10 @@ object LabOcr {
 
 // 化验单常是表格：ML Kit 会按列返回（先所有项目名，再所有结果）。
 // 用每行的外接框把同一水平线上的格子拼回一行，再交给逐行解析。
-private data class OcrCell(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int) {
+// 结果格整个没认出来时的占位：只剩项目 + 参考值两格，不能拿参考值当结果
+private const val MISSING = "□"
+
+internal data class OcrCell(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int) {
     val cy: Int get() = (top + bottom) / 2
     val h: Int get() = bottom - top
 }
@@ -213,9 +217,55 @@ private fun Text.asTableRows(): String {
         }
         if (row != null) row.add(cell) else rows.add(mutableListOf(cell))
     }
-    return rows.joinToString("\n") { row ->
-        row.sortedBy { it.left }.joinToString(" ") { it.text }
+    val sorted = rows.map { it.sortedBy { c -> c.left } }
+    val splitX = panelSplitX(sorted)
+    val pageWidth = cells.maxOf { it.right } - cells.minOf { it.left }
+    // 结果格常被漏认（尿检的「−」整个格子拿不到），只剩项目和参考值两格。
+    // 第二格落在参考值列时补一个 □，让解析层知道「结果没认出来」，别把参考值当结果。
+    val refXs = sorted.firstOrNull { row ->
+        row.any { it.text.contains("检验结果") } &&
+            row.any { it.text.contains("参考值") || it.text.contains("参考范围") }
+    }?.filter { it.text.contains("参考值") || it.text.contains("参考范围") }?.map { it.left }.orEmpty()
+    val out = mutableListOf<String>()
+    fun emit(seg: List<OcrCell>): String {
+        if (refXs.isNotEmpty() && seg.size == 2 &&
+            refXs.any { abs(seg[1].left - it) <= pageWidth * 8 / 100 }
+        ) {
+            return "${seg[0].text} $MISSING ${seg[1].text}"
+        }
+        return seg.joinToString(" ") { it.text }
     }
+    for (row in sorted) {
+        if (splitX == null) {
+            out += emit(row)
+            continue
+        }
+        val left = row.filter { it.left < splitX }
+        val right = row.filter { it.left >= splitX }
+        if (left.isNotEmpty()) out += emit(left)
+        if (right.isNotEmpty()) out += emit(right)
+    }
+    return out.joinToString("\n")
+}
+
+/**
+ * 双栏版式的分栏线（血常规左右两栏、尿检干化学 / 镜检两张表并排）。
+ * 两栏的数字会落到同一行，不切开会串——白细胞会取到右栏 MCV 的参考范围。
+ * 靠表头行定位：表头里有「检验结果 + 参考值」，右栏的「代号 / 项目」列起点就是分栏线。
+ * 单栏表头只有一个「项目名称」且靠左，取不到右栏锚点，就不切。
+ */
+internal fun panelSplitX(rows: List<List<OcrCell>>): Int? {
+    val header = rows.firstOrNull { row ->
+        val texts = row.map { it.text }
+        texts.any { it.contains("检验结果") } &&
+            texts.any { it.contains("参考值") || it.contains("参考范围") }
+    } ?: return null
+    val all = rows.flatten()
+    val minLeft = all.minOf { it.left }
+    val maxRight = all.maxOf { it.right }
+    val mid = minLeft + (maxRight - minLeft) * 45 / 100
+    val anchors = header.filter { it.text.contains("代号") || it.text.contains("项目") }
+    return anchors.filter { it.left > mid }.minOfOrNull { it.left }
 }
 
 // 版式启发式：按指标别名找行，再抽结果 / 单位 / 参考范围；拿不准的标「待确认」，必须人工核对
@@ -229,7 +279,9 @@ object LabParser {
         val lines = raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
         val date = findDate(lines)
         val institution = findInstitution(lines)
-        val values = Metrics.all.mapNotNull { parseMetric(it, lines) }
+        // 尿检报告里也有「白细胞 / 红细胞」，那是镜检计数（个/μL），不是血常规
+        val urineDoc = lines.any { it.contains("尿") }
+        val values = Metrics.all.mapNotNull { parseMetric(it, lines, urineDoc) }
         return ParsedReport(date, institution, values, values.size, values.count { it.pending })
     }
 
@@ -272,18 +324,44 @@ object LabParser {
         }.getOrNull()
     }
 
+    // 抬头行里常混着采样时间和「检验报告单」，只取机构名本身
+    private val HOSPITAL_RE = Regex("""[一-龥]{2,14}医院(?:[(（][一-龥]{2,14}医院[)）])?""")
+    private val CLINIC_RE = Regex(
+        """[一-龥]{2,14}(?:疾病预防控制中心|疾控中心|卫生院|门诊部|检验中心|医学检验实验室)"""
+    )
+
     private fun findInstitution(lines: List<String>): String {
+        for (line in lines) {
+            HOSPITAL_RE.find(line)?.let { return it.value }
+            CLINIC_RE.find(line)?.let { return it.value }
+        }
         val marks = listOf("医院", "疾控", "疾病预防控制", "CDC", "门诊部", "检验中心", "卫生院", "医学检验")
         val line = lines.firstOrNull { l -> marks.any { l.contains(it) } } ?: return ""
         return line.trim().trim('：', ':', ' ', '\t').take(40)
     }
 
-    private fun parseMetric(metric: Metric, lines: List<String>): ParsedValue? {
+    // 血常规里这些代号不是我们跟踪的指标：行首是它们就不是本行项目
+    private val BLOCKED_CODES = setOf(
+        "NEUT%", "NEUT", "LYMPH%", "LYMPH", "LMPH%", "LMPH", "MONO%", "MONO", "EO%", "EO",
+        "BASO%", "BASO", "RBC", "MCV", "MCH", "MCHC", "RDW", "RDW-CV", "RDW-SD",
+        "MPV", "PDW", "PCT", "P-LCR", "P-LCC", "HCT"
+    )
+    private val CODE_HEAD_RE = Regex("""^([A-Za-z][A-Za-z0-9%#+\-]*)""")
+    private val CBC_UNIT_RE = Regex("""10\s*[\^⁹9°]\s*/\s*L|g/L""")
+
+    private fun parseMetric(metric: Metric, lines: List<String>, urineDoc: Boolean): ParsedValue? {
         // 同一指标可能命中多行（CD4 亚群表同时有百分比行与绝对值行），全部解析后挑最可信的一条
         val candidates = lines.mapIndexedNotNull { idx, rawLine ->
             // 项目名在窄栏里会折行：「天门冬氨酸氨」+「基转移酶」，拼起来才完整
             val nameLine = rawLine + continuationOf(lines, idx)
             if (!matchesAlias(nameLine, metric)) return@mapIndexedNotNull null
+            // 「平均血小板体积」里含「血小板」、「红细胞数」里能被错配到 CD4：行首代号是别的项目就不算
+            val code = CODE_HEAD_RE.find(rawLine.trim())?.groupValues?.get(1)
+            if (code != null && code in BLOCKED_CODES) return@mapIndexedNotNull null
+            // 尿检报告的「白细胞 / 红细胞」是镜检计数，不是血常规
+            if (metric.group == MetricGroup.CBC && urineDoc && !CBC_UNIT_RE.containsMatchIn(rawLine)) {
+                return@mapIndexedNotNull null
+            }
             val line = FULL_DATE_RE.replace(rawLine, " ")
             // 「尿素/肌酐 0.05」「CD3+CD4+/CD3+CD8+ 0.804」读出来的是比值，不是两侧任何一项
             if (isHeaderLine(line) || isRatioLine(line)) return@mapIndexedNotNull null
@@ -295,7 +373,7 @@ object LabParser {
                 val choice = matchChoice(stripped, metric.choices)
                 ParsedValue(
                     metric.key, null, choice ?: "", "", null, null,
-                    metric.defaultRef, pending = choice == null
+                    metric.defaultRef, pending = choice == null || rawLine.contains(MISSING)
                 )
             } else {
                 parseNumeric(metric, stripped)
@@ -339,8 +417,13 @@ object LabParser {
         return false
     }
 
+    // ML Kit 会把小数点后断开：「6. 81」「4. 0-10. 0」。不合并的话 6.81 会读成 6
+    private val DECIMAL_GAP_RE = Regex("""(?<=\d)\s*\.\s*(?=\d)""")
+
+    private fun tighten(s: String): String = s.replace(DECIMAL_GAP_RE, ".")
+
     private fun parseNumeric(metric: Metric, stripped: String): ParsedValue {
-        var rest = stripped
+        var rest = tighten(stripped)
         var refLow: Double? = null
         var refHigh: Double? = null
         var refText = ""
@@ -350,7 +433,7 @@ object LabParser {
         // = 百分比值 / 百分比参考 / 绝对值 / 绝对值参考。百分比值本身不带 %，
         // 所以连同它后面的百分比参考范围一起整段剥掉，剩下的才是绝对值。
         val percentColumn = Regex(
-            """\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s*%\s*[-~～–—]\s*\d+(?:\.\d+)?\s*%"""
+            """\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s*%\s*[-~～–—一]{1,3}\s*\d+(?:\.\d+)?\s*%"""
         ).find(rest)
         if (percentColumn != null) rest = rest.replaceRange(percentColumn.range, " ")
 
@@ -364,8 +447,8 @@ object LabParser {
             }
         }
 
-        // 参考范围：7–40 / ≥ 90 / ≤ 40
-        val range = Regex("""(\d+(?:\.\d+)?)\s*[-~～–—]\s*(\d+(?:\.\d+)?)""").find(rest)
+        // 参考范围：7–40 / ≥ 90 / ≤ 40。打印体常用双短横「4. 0--10. 0」，OCR 也会把破折号认成「一」
+        val range = Regex("""(\d+(?:\.\d+)?)\s*[-~～–—一]{1,3}\s*(\d+(?:\.\d+)?)""").find(rest)
         if (range != null) {
             val low = range.groupValues[1].toDoubleOrNull()
             val high = range.groupValues[2].toDoubleOrNull()
@@ -489,11 +572,10 @@ object LabParser {
     }
 
     /**
-     * 拉丁短别名（CD4 / CREA / ALT / PLT）必须精确出现，模糊匹配会把试剂名「ACEA」
-     * 认成 CREA；汉字名与长拉丁名（HIV-1 RNA、HIVRNA）允许 OCR 容错。
+     * 只有纯汉字别名允许模糊匹配。带拉丁字母的（CD4 / CREA / ALT / PLT / CD4细胞）
+     * 必须精确出现——逐字模糊会把「RBC 红细胞数」配成 CD4细胞，把试剂名「ACEA」认成 CREA。
      */
-    private fun canFuzzy(alias: String): Boolean =
-        alias.any { it.code in 0x4E00..0x9FFF } || alias.filterNot { it.isDigit() }.length >= 5
+    private fun canFuzzy(alias: String): Boolean = alias.all { it.code in 0x4E00..0x9FFF }
 
     /** 行里出现的参考范围是否就是该指标的默认参考范围（分隔符归一后整段比对） */
     private fun refEcho(text: String, defaultRef: String): Boolean {
@@ -532,6 +614,13 @@ object LabParser {
     private fun matchChoice(text: String, choices: List<String>): String? {
         val n = text.replace(" ", "")
         if (n.contains("未见异常") || n.contains("无异常")) return "正常"
+        // 尿常规常用符号写结果：± / +− 弱阳性，+ ~ ++++ 阳性等级，− 阴性
+        val weak = if (n.contains("弱阳") || n.contains("±") || n.contains("+-") || n.contains("+−")) "弱阳性(±)" else null
+        if (weak != null && choices.contains(weak)) return weak
+        val plus = Regex("""[1-4]\+""").find(n)?.value
+            ?: Regex("""(?<![\d.])[+＋]{1,4}(?![\d.])""").find(n)?.let { "${it.value.length.coerceAtMost(4)}+" }
+        if (plus != null && choices.contains(plus)) return plus
+        if (choices.contains("阴性") && Regex("""(^|[^\d])[-−–—]($|[^\d])""").containsMatchIn(n)) return "阴性"
         for (c in choices.sortedByDescending { it.length }) {
             val hit = when (c) {
                 "弱阳性(±)" -> n.contains("弱阳性") || n.contains("±")
@@ -553,7 +642,7 @@ object LabParser {
             "mmol/L", "mL/min", "g/L"
         )
         known.firstOrNull { line.contains(it, ignoreCase = true) }?.let { return it }
-        Regex("""[×xX]?\s*10\s*[\^⁹9]\s*/\s*L""").find(line)?.let { return "×10⁹/L" }
+        Regex("""[×xX]?\s*10\s*[\^⁹9°]\s*/\s*L""").find(line)?.let { return "×10⁹/L" }
         return null
     }
 

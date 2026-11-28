@@ -157,6 +157,101 @@ class LabParserTest {
         )
     }
 
+    // 真机日志里的血常规版式：小数点后被断开、双短横范围、右栏与左栏被拼进同一行
+    @Test
+    fun decimalGapAndDoubleDashRange() {
+        val report = LabParser.parse(
+            """
+            WBC 白细胞数 6. 81 4. 0-10. 0 10 9/L
+            HGB 血红蛋白浓度 165 ↑ 120--160
+            PLT 血小板数 229 100-300 10 9/L
+            """.trimIndent()
+        )
+        val byKey = report.values.associateBy { it.key }
+        assertEquals(6.81, byKey["wbc"]!!.num!!, 0.001)
+        assertEquals(4.0, byKey["wbc"]!!.refLow!!, 0.001)
+        assertEquals(10.0, byKey["wbc"]!!.refHigh!!, 0.001)
+        assertEquals("×10⁹/L", byKey["wbc"]!!.unit)
+        assertEquals(165.0, byKey["hgb"]!!.num!!, 0.001)
+        assertEquals(120.0, byKey["hgb"]!!.refLow!!, 0.001)
+        assertEquals(160.0, byKey["hgb"]!!.refHigh!!, 0.001)
+        assertEquals(229.0, byKey["plt"]!!.num!!, 0.001)
+        assertEquals(100.0, byKey["plt"]!!.refLow!!, 0.001)
+        assertEquals(300.0, byKey["plt"]!!.refHigh!!, 0.001)
+    }
+
+    // 平均血小板体积 / 红细胞数 不是我们跟踪的血小板、CD4：行首代号属于别的项目就不该命中
+    @Test
+    fun otherBloodCodesDoNotHijackTrackedMetrics() {
+        val report = LabParser.parse(
+            """
+            MPV 平均血小板体休积 9.50 6.5-12.0 fL
+            RBC 红细胞数 4. 99 4. 00-5. 50
+            MCH 平均红细胞血红蛋白含量 33. 10 27.0-34.0 pg
+            """.trimIndent()
+        )
+        val keys = report.values.map { it.key }
+        assertFalse("不该把 MPV 当血小板", keys.contains("plt"))
+        assertFalse("不该把红细胞数当 CD4", keys.contains("cd4"))
+        assertFalse("不该把 MCH 当血红蛋白", keys.contains("hgb"))
+    }
+
+    // 尿检报告里的白细胞 / 红细胞是镜检计数，不能进血常规
+    @Test
+    fun urineDocDoesNotFeedBloodCbc() {
+        val report = LabParser.parse(
+            """
+            尿常规检查
+            白细胞 阴性 异形红细胞率 %
+            白细胞 1 个/uL 0-12
+            """.trimIndent()
+        )
+        assertFalse(report.values.any { it.key == "wbc" })
+    }
+
+    // 尿常规用符号写结果：− 阴性、+− 弱阳性、++ 两级阳性
+    @Test
+    fun urineSymbolsMapToChoices() {
+        assertEquals("阴性", LabParser.parse("隐血 -").values.first { it.key == "urine_blood" }.text)
+        assertEquals("弱阳性(±)", LabParser.parse("蛋白质 +-").values.first { it.key == "urine_protein" }.text)
+        assertEquals("2+", LabParser.parse("尿蛋白 ++").values.first { it.key == "urine_protein" }.text)
+    }
+
+    // 结果格整个没认出来（尿检的「−」格子）时只剩项目和参考值，不能把参考值当结果
+    @Test
+    fun missingResultCellStaysPending() {
+        val v = LabParser.parse("隐血 □ 阴性").values.first { it.key == "urine_blood" }
+        assertEquals("阴性", v.text)
+        assertTrue(v.pending)
+    }
+
+    @Test
+    fun institutionTakesHospitalNameOnly() {
+        val report = LabParser.parse("采样: 2022-06-17 09:23 枣庄市肿瘤医院(枣庄市胸科医院)尿检验报告单")
+        assertEquals("枣庄市肿瘤医院(枣庄市胸科医院)", report.institution)
+    }
+
+    // 双栏表头里第二处「代号 / 项目」列就是分栏线；单栏表头不切
+    @Test
+    fun panelSplitFindsRightPanelFromHeader() {
+        fun cell(t: String, l: Int, r: Int) = OcrCell(t, l, 0, r, 20)
+        val header = listOf(
+            cell("代号", 0, 40), cell("项目名称", 60, 140), cell("检验结果", 160, 240), cell("参考值", 260, 320),
+            cell("代号", 600, 640), cell("项目名称", 660, 740), cell("检验结果", 760, 840), cell("参考值", 860, 920)
+        )
+        val data = listOf(
+            cell("WBC", 0, 40), cell("白细胞数", 60, 140), cell("6.81", 160, 240), cell("4.0-10.0", 260, 320),
+            cell("MCV", 600, 640), cell("平均红细胞体积", 660, 740), cell("101.00", 760, 840), cell("80.0-100.0", 860, 920)
+        )
+        assertEquals(600, panelSplitX(listOf(header, data)))
+
+        val single = listOf(
+            cell("项目名称", 60, 140), cell("检验结果", 160, 240), cell("参考值", 260, 320),
+            cell("ALT", 0, 40), cell("62", 160, 240), cell("7-40", 260, 320)
+        )
+        assertNull(panelSplitX(listOf(single)))
+    }
+
     @Test
     fun cd4PrefersAbsoluteCountOverPercentage() {
         // 淋巴细胞亚群表里 CD4 有「%」行和绝对值行，必须取绝对值

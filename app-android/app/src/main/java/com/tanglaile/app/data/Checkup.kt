@@ -162,7 +162,7 @@ object Metrics {
         ),
         Metric(
             "urine_protein", "尿蛋白", MetricGroup.URINE, "", MetricKind.CHOICE,
-            listOf("尿蛋白"), "阴性", listOf("阴性", "弱阳性(±)", "1+", "2+", "3+", "4+")
+            listOf("尿蛋白", "蛋白质"), "阴性", listOf("阴性", "弱阳性(±)", "1+", "2+", "3+", "4+")
         ),
         Metric(
             "urine_blood", "尿潜血", MetricGroup.URINE, "", MetricKind.CHOICE,
