@@ -233,21 +233,32 @@ object LabParser {
         return ParsedReport(date, institution, values, values.size, values.count { it.pending })
     }
 
+    private val TITLE_MARKS = listOf("医院", "报告单", "检验中心", "疾病预防控制", "门诊部", "卫生院")
+
     /**
-     * 方向打分。ML Kit 对四个方向都能把字认出来，光看「认出几个项目」分不出方向；
-     * 行框形状才行：文字躺倒时每行都是竖长框。横框数 - 竖框数 决定是不是躺倒；
-     * 同样横着的两个候选（正放 / 倒放）里，数值在参考范围之前的一侧是正放——
-     * 倒放时 ML Kit 会把每行从右往左念，参考范围就排到了数值前面。
-     * 权重让形状远大于顺序：一页 50 行，形状差 500 分，顺序差撑死几十。
+     * 方向打分。ML Kit 对四个方向都能把字认出来，光看「认出几个项目」分不出方向：
+     * 横框多就是横着放，竖框多就是躺倒。同样横着的两个候选（正放 / 倒放）里看抬头——
+     * 每行按图片上的上下顺序排，医院的抬头行在页首才是正放，倒放时它会落到最后几行。
+     * 少数单子没有抬头，退回「数值在参考范围之前」判断（倒放时参考范围会被念到前面）。
+     * 顺序分权重小：抬头分 ±150 足以压过行数噪声，没有抬头时顺序分才起作用。
      */
     internal fun orientationScore(raw: String, horizontal: Int, vertical: Int): Int {
+        val rows = raw.split('\n').filter { it.isNotBlank() }
+        val titleRow = rows.indexOfFirst { r -> TITLE_MARKS.any { r.contains(it) } }
+        val uprightBonus = when {
+            titleRow < 0 -> 0
+            titleRow * 3 < rows.size -> 150
+            titleRow >= rows.size * 2 / 3 -> -150
+            else -> 0
+        }
+        val sidewaysPenalty = if (horizontal > vertical) 0 else -400
         val valueFirst = Regex(
             """\d+(?:\.\d+)?\s*%?\s+\d+(?:\.\d+)?\s*%?\s*[-~～–—]\s*\d+(?:\.\d+)?"""
         ).findAll(raw).count()
         val refFirst = Regex(
             """\d+(?:\.\d+)?\s*[-~～–—]\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?"""
         ).findAll(raw).count()
-        return (horizontal - vertical) * 10 + valueFirst - refFirst
+        return sidewaysPenalty + uprightBonus + valueFirst - refFirst
     }
 
     private fun findDate(lines: List<String>): LocalDate? {

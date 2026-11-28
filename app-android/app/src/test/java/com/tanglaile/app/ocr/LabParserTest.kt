@@ -114,9 +114,14 @@ class LabParserTest {
         }
     }
 
-    // 真机日志里的两段 raw：正放时「数值 参考范围」在前，倒放时参考范围被念到前面
-    private val uprightRaw = "CD3+ 63.31 50%-84% 1259 770-2041\nCD3+CD4+ 24.35 27%-51% 484 414-1123"
-    private val flippedRaw = "238-874 602 15%-44% 30.27 CD3+CD8+\n414-1123 484 27%-51% 24.35 CD3+CD4+"
+    // 真机日志里的版式：正放时医院抬头在第一行，倒放时抬头落到最后几行
+    private val uprightRaw =
+        "枣庄市肿瘤医院检验报告单\n姓名:张三\nCD3+CD4+ 24.35 27%-51% 484 414-1123\n声明:结果供医生参考"
+    private val flippedRaw =
+        "声明:结果供医生参考\nCD3+CD4+ 24.35 27%-51% 484 414-1123\n姓名:张三\n枣庄市肿瘤医院检验报告单"
+    // 没有抬头的单子退回数值顺序：正放「数值 参考范围」，倒放参考范围被念到前面
+    private val noTitleRaw = "CD3+ 63.31 50%-84% 1259 770-2041\nCD3+CD4+ 24.35 27%-51% 484 414-1123"
+    private val noTitleFlipped = "238-874 602 15%-44% 30.27 CD3+CD8+\n414-1123 484 27%-51% 24.35 CD3+CD4+"
 
     @Test
     fun orientationScorePrefersHorizontalRows() {
@@ -124,14 +129,22 @@ class LabParserTest {
         val upright = LabParser.orientationScore(uprightRaw, 55, 1)
         val sideways = LabParser.orientationScore(uprightRaw, 1, 56)
         assertTrue("$upright 应高于 $sideways", upright > sideways)
-        assertTrue("形状分要压过顺序分", upright - sideways > 400)
+        assertTrue("形状分要压过顺序分", upright - sideways >= 400)
     }
 
     @Test
-    fun orientationScorePrefersValueBeforeRangeWhenBothHorizontal() {
-        // 正放和倒放都是横框，靠「数值在参考范围之前」分正反
+    fun orientationScorePrefersTitleAtTopWhenBothHorizontal() {
+        // 正放和倒放都是横框，靠医院抬头在页首还是页尾分正反
         val upright = LabParser.orientationScore(uprightRaw, 55, 2)
         val flipped = LabParser.orientationScore(flippedRaw, 55, 2)
+        assertTrue("$upright 应高于 $flipped", upright > flipped)
+        assertTrue("抬头分要能压过行数与顺序噪声", upright - flipped >= 300)
+    }
+
+    @Test
+    fun orientationScoreFallsBackToValueOrderWithoutTitle() {
+        val upright = LabParser.orientationScore(noTitleRaw, 55, 2)
+        val flipped = LabParser.orientationScore(noTitleFlipped, 55, 2)
         assertTrue("$upright 应高于 $flipped", upright > flipped)
     }
 
