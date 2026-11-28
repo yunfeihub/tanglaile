@@ -120,6 +120,21 @@ class DoseStatsTest {
         assertEquals(d1, streak.start)
     }
 
+    // 补记早于开始使用日的日子：有记录就照常显示、照常进统计，和月卡数字对得上；
+    // 没有记录的日子仍然留白（不惩罚未知）
+    @Test
+    fun backfilledDayBeforeStartDateIsShownAndCounted() {
+        val startLate = LocalDate.of(2026, 11, 25)
+        val later = LocalDate.of(2026, 11, 28)
+        val back = LocalDate.of(2026, 11, 20)
+        val recs = listOf(rec(back, "LATE"))
+        assertEquals(DayState.Late, dayStateFor(recs, 1, back, later, startLate))
+        val s = countPeriod(mapOf(day(back, recs.first())), back, back, later, startLate, one)
+        assertEquals(1, s.due)
+        assertEquals(1, s.late)
+        assertNull(dayStateFor(emptyList(), 1, back.minusDays(1), later, startLate))
+    }
+
     @Test
     fun todayPartialIsNotMissedYet() {
         val recMap = mapOf(day(today, rec(today, "TAKEN", 0, 480)))

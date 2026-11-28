@@ -40,8 +40,10 @@ fun dayStateFor(
     today: LocalDate,
     startDate: LocalDate,
 ): DayState? {
-    if (due <= 0 || date.isBefore(startDate)) return null
-    if (date.isAfter(today)) return null
+    if (due <= 0 || date.isAfter(today)) return null
+    // 补记可以早于开始使用日（共识 22）：这样的日子有记录就照常显示、照常进统计；
+    // 没有记录才留白，不把「开始使用前」的未知日子当成漏服
+    if (date.isBefore(startDate) && recs.isEmpty()) return null
     val taken = takenCount(recs)
     val late = recs.any { it.status == "LATE" }
     val explicitMissed = recs.any { it.status == "MISSED" }
