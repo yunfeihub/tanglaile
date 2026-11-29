@@ -18,7 +18,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -34,6 +36,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +70,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,8 +81,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -87,6 +94,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -147,7 +156,9 @@ import com.tanglaile.app.data.takenCount
 import com.tanglaile.app.notify.CheckupReminder
 import com.tanglaile.app.notify.Reminder
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -157,6 +168,10 @@ import java.time.LocalTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 internal val Bg = Color(0xFFE9EAE4)
 internal val Foil = Color(0xFFEDEEE8)
@@ -202,6 +217,30 @@ private fun monthStats(
     }
     return countPeriod(recMap, from, to, today, startDate, due)
 }
+
+// 今天快记：点击时刻即服药时刻；计划时间前后 2 小时内算按时，否则算晚
+private suspend fun quickRecord(dao: DoseDao, date: LocalDate, slot: Int, slotMinute: Int) {
+    val now = LocalTime.now()
+    val minute = now.hour * 60 + now.minute
+    val onTime = minute >= (slotMinute - 120).coerceAtLeast(0) && minute <= slotMinute + 120
+    dao.upsert(
+        DoseRecord(
+            date = date.toString(),
+            slot = slot,
+            status = if (onTime) "TAKEN" else "LATE",
+            takenMinuteOfDay = minute
+        )
+    )
+}
+
+// 今天格打卡动作「合上」的请求：只带剂次，其余文案与时间都从当天方案读
+private data class CheckinReq(val slot: Int)
+
+// 药片掉落的分段缓动：落下加速、触底弹起减速、再落下加速；纸套合上也用同一条顺滑曲线
+private val FallEaseDown = CubicBezierEasing(.45f, 0f, .9f, .55f)
+private val FallEaseUp = CubicBezierEasing(.18f, .62f, .36f, 1f)
+private val FallEaseOut = CubicBezierEasing(.5f, 0f, .95f, .5f)
+private val LidEase = CubicBezierEasing(.22f, 1f, .36f, 1f)
 
 // 应用锁的会话记忆：同一进程内解开过就不再重复问（转屏重建也不问）；进程被杀后重新上锁
 private object LockSession {
@@ -498,67 +537,99 @@ fun App() {
     // 报告页用 -1 当页面键：点报告 = 文书从纸上落下；切 tab = 顺着 tab 的方向轻推一下
     val pageKey = if (showReport) -1 else tab
 
-    Column(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
-        Box(Modifier.weight(1f)) {
-            AnimatedContent(
-                targetState = pageKey,
-                transitionSpec = {
-                    if (targetState == -1 || initialState == -1) {
-                        (fadeIn(tween(240, delayMillis = 40), initialAlpha = 0f) +
-                            scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.985f)) togetherWith
-                            fadeOut(tween(120))
-                    } else {
-                        val dir = if (targetState > initialState) 1 else -1
-                        (fadeIn(tween(200)) + slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 20 * dir }) togetherWith
-                            (fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { -it / 20 * dir })
+    // 打卡动作「合上」盖在整屏之上（含底栏），所以放在根 Box 里
+    var checkin by remember { mutableStateOf<CheckinReq?>(null) }
+    // 今天格在屏幕上的位置：动作收尾时盒子缩进格子里
+    var todayCellRect by remember { mutableStateOf<Rect?>(null) }
+    // 章真正落进格子的那一刻才起播；和记录写入分开计数
+    var checkinPop by remember { mutableIntStateOf(0) }
+
+    Box(Modifier.fillMaxSize().background(Bg)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Box(Modifier.weight(1f)) {
+                AnimatedContent(
+                    targetState = pageKey,
+                    transitionSpec = {
+                        if (targetState == -1 || initialState == -1) {
+                            (fadeIn(tween(240, delayMillis = 40), initialAlpha = 0f) +
+                                scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.985f)) togetherWith
+                                fadeOut(tween(120))
+                        } else {
+                            val dir = if (targetState > initialState) 1 else -1
+                            (fadeIn(tween(200)) + slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 20 * dir }) togetherWith
+                                (fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { -it / 20 * dir })
+                        }
+                    },
+                    label = "page"
+                ) { key ->
+                    when (key) {
+                        -1 -> ReportPage(
+                            today = today, startDate = startDate, dao = dao,
+                            regimens = regimens, fallbackMinute = fallbackMinute,
+                            onClose = { showReport = false }
+                        )
+                        1 -> RecordPage(
+                            today = today, startDate = startDate, shown = shown,
+                            canPrev = canPrev, canNext = canNext,
+                            onPrev = { shown = shown.minusMonths(1) },
+                            onNext = { shown = shown.plusMonths(1) },
+                            recMap = recMap,
+                            planFor = { d -> planAt(regimens, d, fallbackMinute) },
+                            dao = dao, scope = scope
+                        )
+                        2 -> CheckupPage(today = today)
+                        3 -> AnalysisPage(
+                            today = today, startDate = startDate, floorDate = floorDate, shown = shown,
+                            canPrev = canPrev, canNext = canNext,
+                            onPrev = { shown = shown.minusMonths(1) },
+                            onNext = { shown = shown.plusMonths(1) },
+                            recMap = recMap, due = due,
+                            onOpenReport = { showReport = true }
+                        )
+                        4 -> MinePage(
+                            today = today, dao = dao, regimenDao = regimenDao, plan = planToday,
+                            fallbackMinute = fallbackMinute, scope = scope,
+                            onImported = { startDate = Meta.startDate(context) }
+                        )
+                        else -> TodayPage(
+                            today = today, startDate = startDate, floorDate = floorDate, shown = shown, curMonth = curMonth,
+                            canPrev = canPrev, canNext = canNext,
+                            onPrev = { shown = shown.minusMonths(1) },
+                            onNext = { shown = shown.plusMonths(1) },
+                            recMap = recMap, plan = planToday, due = due,
+                            planFor = { d -> planAt(regimens, d, fallbackMinute) },
+                            dao = dao, scope = scope,
+                            onOpenAnalysis = { tab = 3 },
+                            onOpenCheckup = { tab = 2 },
+                            popKey = checkinPop,
+                            onAct = { checkin = CheckinReq(it) },
+                            onTodayBounds = { todayCellRect = it }
+                        )
                     }
-                },
-                label = "page"
-            ) { key ->
-                when (key) {
-                    -1 -> ReportPage(
-                        today = today, startDate = startDate, dao = dao,
-                        regimens = regimens, fallbackMinute = fallbackMinute,
-                        onClose = { showReport = false }
-                    )
-                    1 -> RecordPage(
-                        today = today, startDate = startDate, shown = shown,
-                        canPrev = canPrev, canNext = canNext,
-                        onPrev = { shown = shown.minusMonths(1) },
-                        onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap,
-                        planFor = { d -> planAt(regimens, d, fallbackMinute) },
-                        dao = dao, scope = scope
-                    )
-                    2 -> CheckupPage(today = today)
-                    3 -> AnalysisPage(
-                        today = today, startDate = startDate, floorDate = floorDate, shown = shown,
-                        canPrev = canPrev, canNext = canNext,
-                        onPrev = { shown = shown.minusMonths(1) },
-                        onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap, due = due,
-                        onOpenReport = { showReport = true }
-                    )
-                    4 -> MinePage(
-                        today = today, dao = dao, regimenDao = regimenDao, plan = planToday,
-                        fallbackMinute = fallbackMinute, scope = scope,
-                        onImported = { startDate = Meta.startDate(context) }
-                    )
-                    else -> TodayPage(
-                        today = today, startDate = startDate, floorDate = floorDate, shown = shown, curMonth = curMonth,
-                        canPrev = canPrev, canNext = canNext,
-                        onPrev = { shown = shown.minusMonths(1) },
-                        onNext = { shown = shown.plusMonths(1) },
-                        recMap = recMap, plan = planToday, due = due,
-                        planFor = { d -> planAt(regimens, d, fallbackMinute) },
-                        dao = dao, scope = scope,
-                        onOpenAnalysis = { tab = 3 },
-                        onOpenCheckup = { tab = 2 }
-                    )
                 }
             }
+            if (!showReport) TabBar(selected = tab, onSelect = { tab = it })
         }
-        if (!showReport) TabBar(selected = tab, onSelect = { tab = it })
+    checkin?.let { req ->
+        val slotMinute = planToday.times.getOrElse(req.slot) { planToday.times.firstOrNull() ?: 0 }
+        CheckinAct(
+            date = today,
+            slot = req.slot,
+            slotMinute = slotMinute,
+            doses = planToday.doses,
+            planName = planToday.name,
+            pillText = planToday.pillText(req.slot),
+            cellRect = todayCellRect,
+            onCommit = {
+                // 合上的一刻就写库：动画只负责把已经发生的事送到格子里
+                scope.launch(Dispatchers.IO) { quickRecord(dao, today, req.slot, slotMinute) }
+            },
+            onFinish = {
+                checkin = null
+                checkinPop++
+            }
+        )
+    }
     }
 }
 
@@ -582,6 +653,9 @@ private fun TodayPage(
     scope: CoroutineScope,
     onOpenAnalysis: () -> Unit,
     onOpenCheckup: () -> Unit,
+    popKey: Int,
+    onAct: (Int) -> Unit,
+    onTodayBounds: (Rect) -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -606,8 +680,6 @@ private fun TodayPage(
     val isCurrent = shown == curMonth
     val density = LocalDensity.current
     var drag by remember { mutableStateOf(0f) }
-    // 打卡后今天格的章盖下去一次；0 = 还没打过，进页面不播
-    var cellPop by remember { mutableIntStateOf(0) }
     val scopeIO = scope
 
     val single = plan.doses == 1
@@ -622,25 +694,6 @@ private fun TodayPage(
     }
     val minutesToNext = nextSlot?.let { i ->
         ChronoUnit.MINUTES.between(LocalTime.now(), LocalTime.of(plan.times[i] / 60, plan.times[i] % 60)).toInt()
-    }
-
-    fun markDose(slot: Int) {
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        cellPop++
-        scopeIO.launch(Dispatchers.IO) {
-            val now = LocalTime.now()
-            val minute = now.hour * 60 + now.minute
-            val slotTime = plan.times.getOrNull(slot) ?: plan.times.first()
-            val onTime = minute >= (slotTime - 120).coerceAtLeast(0) && minute <= slotTime + 120
-            dao.upsert(
-                DoseRecord(
-                    date = today.toString(),
-                    slot = slot,
-                    status = if (onTime) "TAKEN" else "LATE",
-                    takenMinuteOfDay = minute
-                )
-            )
-        }
     }
 
     // 早上补昨天最后一剂：真实吃药时间不知道，按该剂的准点记
@@ -864,13 +917,13 @@ private fun TodayPage(
                                                 } else {
                                                     "${takenCount(recs)}/$dayDue"
                                                 },
-                                                popKey = cellPop,
+                                                popKey = popKey,
                                                 onTap = {
                                                     if (single) {
                                                         when {
                                                             takenToday -> undoSlot = 0
                                                             plan.times[0] - nowMinute > 120 -> blockedHint(plan.times[0])
-                                                            else -> markDose(0)
+                                                            else -> onAct(0)
                                                         }
                                                     } else {
                                                         val ys = yesterdaySlot
@@ -883,13 +936,11 @@ private fun TodayPage(
                                                             ys != null -> markYesterday(ys)
                                                             slot == null -> showDoses = true
                                                             plan.times[slot] - nowMinute > 120 -> blockedHint(plan.times[slot])
-                                                            else -> {
-                                                                markDose(slot)
-                                                                toast = "已记${slotPart(plan.times[slot])}那剂"
-                                                            }
+                                                            else -> onAct(slot)
                                                         }
                                                     }
-                                                }
+                                                },
+                                                onBounds = if (isCurrent && date == today) onTodayBounds else null
                                             )
                                         }
                                     }
@@ -1086,7 +1137,7 @@ private fun TodayPage(
                         onClick = {
                             showDoses = false
                             if (rec?.status == "TAKEN" || rec?.status == "LATE") undoSlot = slot
-                            else markDose(slot)
+                            else onAct(slot)
                         }
                     )
                     if (slot != plan.doses - 1) Spacer(Modifier.height(8.dp))
@@ -1094,6 +1145,297 @@ private fun TodayPage(
             }
         }
     }
+}
+
+// 今天格的打卡动作「合上」：纸套往下推，药片被挤出来，在屏幕底边弹一下穿出屏幕，
+// 盒子再缩进今天格里盖章。记录在合上那一刻写下，动画只负责把它送到格子里。
+@Composable
+private fun CheckinAct(
+    date: LocalDate,
+    slot: Int,
+    slotMinute: Int,
+    doses: Int,
+    planName: String,
+    pillText: String,
+    cellRect: Rect?,
+    onCommit: () -> Unit,
+    onFinish: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    val boxSize = 272.dp
+    val boxPx = with(density) { boxSize.toPx() }
+    val pillW = 42.dp
+    val pillH = 20.dp
+    val pillWPx = with(density) { pillW.toPx() }
+    val pillHPx = with(density) { pillH.toPx() }
+    // 纸套下沿离药片还有 24dp 就开始掉：药片在套子前沿被挤出来，而不是被盖住
+    val triggerPx = with(density) { 84.dp.toPx() }
+    val commitPx = with(density) { 48.dp.toPx() }
+    val bouncePx = with(density) { 88.dp.toPx() }
+    val outPx = with(density) { 42.dp.toPx() }
+    val driftPx = with(density) { 1.dp.toPx() }
+
+    val lidY = remember { Animatable(-boxPx / 2f) }
+    val dropP = remember { Animatable(0f) }
+    val morphP = remember { Animatable(0f) }
+    var busy by remember { mutableStateOf(false) }
+    var dropped by remember { mutableStateOf(false) }
+    var dropJob by remember { mutableStateOf<Job?>(null) }
+    var pillTopLeft by remember { mutableStateOf(Offset.Zero) }
+    var boxBounds by remember { mutableStateOf<Rect?>(null) }
+    var overlayH by remember { mutableFloatStateOf(0f) }
+    var fallD1 by remember { mutableFloatStateOf(0f) }
+    var fallApex by remember { mutableFloatStateOf(0f) }
+    var fallOut by remember { mutableFloatStateOf(0f) }
+
+    // 药片从内衬里掉出来：落到屏幕底边、弹起 88dp、再落出屏幕
+    fun fireDrop() {
+        if (dropped) return
+        val rot = (72.0 * PI / 180.0).toFloat()
+        val rotH = abs(pillWPx * sin(rot)) + abs(pillHPx * cos(rot))
+        val d1 = overlayH - pillTopLeft.y - pillHPx - (rotH - pillHPx) / 2f
+        fallD1 = d1
+        fallApex = d1 - bouncePx
+        fallOut = d1 + pillHPx + outPx
+        dropped = true
+        dropJob = scope.launch { dropP.animateTo(1f, tween(820, easing = LinearEasing)) }
+    }
+
+    fun commit() {
+        if (busy) return
+        busy = true
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        onCommit()
+        scope.launch {
+            // 合上的过程中每一帧盯住套子下沿：到位置就把药片挤出去
+            lidY.animateTo(0f, tween(400, easing = LidEase)) {
+                if (!dropped && this.value >= -triggerPx) fireDrop()
+            }
+            if (!dropped) fireDrop()
+            dropJob?.join()
+            val tr = cellRect
+            val br = boxBounds
+            if (tr != null && br != null && br.width > 0f && br.height > 0f) {
+                morphP.animateTo(1f, tween(640, easing = LidEase))
+            }
+            onFinish()
+        }
+    }
+
+    fun springBack() {
+        scope.launch {
+            lidY.animateTo(-boxPx / 2f, spring(dampingRatio = 0.6f, stiffness = 380f))
+        }
+    }
+
+    val tapMod = Modifier.pointerInput(busy) {
+        if (!busy) detectTapGestures { commit() }
+    }
+    val dragMod = Modifier.pointerInput(busy) {
+        if (!busy) {
+            detectVerticalDragGestures(
+                onDragEnd = {
+                    if (!busy) {
+                        if (dropped || lidY.value > -boxPx / 2f + commitPx) commit() else springBack()
+                    }
+                },
+                onDragCancel = { if (!busy) springBack() }
+            ) { change, amount ->
+                change.consume()
+                if (!busy) {
+                    val next = (lidY.value + amount).coerceIn(-boxPx / 2f, 0f)
+                    // 立即落值，别把 snap 排到队尾去打断合上动画
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) { lidY.snapTo(next) }
+                    if (next >= -triggerPx && !dropped) fireDrop()
+                }
+            }
+        }
+    }
+
+    val meta = if (doses <= 1) {
+        "$planName $pillText · ${slotLabel(slotMinute)}"
+    } else {
+        "$planName · ${slotLabel(slotMinute)} 那剂 · 今天 $doses 剂"
+    }
+    val trayNote = if (doses <= 1) "今天 · 1 粒" else "今天 · 第 ${slot + 1} 剂"
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { overlayH = it.size.height.toFloat() }
+            .pointerInput(Unit) { detectTapGestures { } }
+    ) {
+        // 纸色底要在 layer 里面：alpha 才会真的退掉，露出下面的月历
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = (1f - morphP.value * 1.35f).coerceIn(0f, 1f) }
+                .background(Bg)
+        )
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(
+                Modifier
+                    .padding(start = 22.dp, end = 22.dp, top = 12.dp)
+                    .graphicsLayer { alpha = (1f - morphP.value * 1.6f).coerceIn(0f, 1f) }
+            ) {
+                Text(
+                    "今天 · 星期${WEEK[date.dayOfWeek.value % 7]}",
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 2.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("把今天收好", fontSize = 26.sp, fontWeight = FontWeight.Black, color = Ink)
+                Spacer(Modifier.height(4.dp))
+                Text(meta, fontSize = 13.sp, color = Mid, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Column(
+                Modifier.weight(1f).fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(boxSize)
+                        .onGloballyPositioned { boxBounds = it.boundsInRoot() }
+                        .graphicsLayer {
+                            val p = morphP.value
+                            val br = boxBounds
+                            val tr = cellRect
+                            if (p > 0f && br != null && tr != null && br.width > 0f && br.height > 0f) {
+                                translationX = (tr.center.x - br.center.x) * p
+                                translationY = (tr.center.y - br.center.y) * p
+                                scaleX = 1f + (tr.width / br.width - 1f) * p
+                                scaleY = 1f + (tr.height / br.height - 1f) * p
+                            }
+                        }
+                        .then(tapMod)
+                        .then(dragMod)
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .shadow(12.dp, RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFD3D5CD))
+                    ) {
+                        // 内衬：今天这粒躺在里面
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(10.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(
+                                    Brush.verticalGradient(listOf(Color(0xFFF6F7F1), Color(0xFFECEDE6)))
+                                )
+                                .border(1.dp, Color(0x121D1D1A), RoundedCornerShape(4.dp))
+                        ) {
+                            Column(
+                                Modifier.align(Alignment.BottomCenter).padding(bottom = 26.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(trayNote, fontSize = 11.sp, color = Mid, letterSpacing = 1.sp)
+                                Spacer(Modifier.height(14.dp))
+                                Box(
+                                    Modifier
+                                        .size(pillW, pillH)
+                                        .onGloballyPositioned { pillTopLeft = it.boundsInRoot().topLeft }
+                                        .graphicsLayer { alpha = if (dropped) 0f else 1f }
+                                ) { SugarPill(pillW, pillH) }
+                            }
+                        }
+                        // 纸套：推下去就盖住今天，套面写着今天
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { translationY = lidY.value }
+                                .shadow(14.dp, RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFFE6E7E0))
+                        ) {
+                            Column(
+                                Modifier.align(Alignment.BottomStart).padding(start = 24.dp, bottom = 22.dp)
+                            ) {
+                                Text(
+                                    "星期${WEEK[date.dayOfWeek.value % 7]}",
+                                    fontSize = 12.sp, color = Mid
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "${date.monthValue}月${date.dayOfMonth}日",
+                                    fontSize = 27.sp, fontWeight = FontWeight.Black, color = Ink,
+                                    letterSpacing = (-0.3).sp
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(26.dp))
+                Text(
+                    "把纸套往下推，盖住今天",
+                    modifier = Modifier.graphicsLayer {
+                        alpha = (1f - morphP.value * 1.6f).coerceIn(0f, 1f)
+                    },
+                    fontSize = 13.sp, color = Mid
+                )
+            }
+        }
+        // 落出来的那片药：落到屏幕底边弹起，再落出屏幕
+        if (dropped) {
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .size(pillW, pillH)
+                    .graphicsLayer {
+                        val p = dropP.value
+                        val y = when {
+                            p <= 0.44f -> fallD1 * FallEaseDown.transform(p / 0.44f)
+                            p <= 0.63f -> fallD1 + (fallApex - fallD1) * FallEaseUp.transform((p - 0.44f) / 0.19f)
+                            else -> fallApex + (fallOut - fallApex) * FallEaseOut.transform((p - 0.63f) / 0.37f)
+                        }
+                        val x = when {
+                            p <= 0.44f -> 6f * driftPx * FallEaseDown.transform(p / 0.44f)
+                            p <= 0.63f -> 6f * driftPx + 3f * driftPx * FallEaseUp.transform((p - 0.44f) / 0.19f)
+                            else -> 9f * driftPx + 9f * driftPx * FallEaseOut.transform((p - 0.63f) / 0.37f)
+                        }
+                        translationX = pillTopLeft.x + x
+                        translationY = pillTopLeft.y + y
+                        rotationZ = when {
+                            p <= 0.44f -> 72f * FallEaseDown.transform(p / 0.44f)
+                            p <= 0.63f -> 72f + 54f * FallEaseUp.transform((p - 0.44f) / 0.19f)
+                            else -> 126f + 86f * FallEaseOut.transform((p - 0.63f) / 0.37f)
+                        }
+                    }
+            ) { SugarPill(pillW, pillH) }
+        }
+    }
+}
+
+// 橙色长药片：哑光橙、中缝一条压线；今天格和打卡动作共用这一片
+@Composable
+private fun SugarPill(width: Dp, height: Dp) {
+    val shape = RoundedCornerShape(height / 2)
+    Box(
+        Modifier
+            .size(width, height)
+            .shadow(2.dp, shape)
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    0f to Color(0xFFE09A5E),
+                    0.54f to Color(0xFFD08345),
+                    1f to Color(0xFFB96A32)
+                )
+            )
+            .drawBehind {
+                val inset = size.height * 0.27f
+                val x = size.width / 2f
+                val sw = 1.5.dp.toPx()
+                drawLine(Color(0x337A3A12), Offset(x - sw, inset), Offset(x - sw, size.height - inset), sw)
+                drawLine(Color(0x55FFECD6), Offset(x + sw, inset), Offset(x + sw, size.height - inset), sw)
+            }
+    )
 }
 
 // 今天页 / 补剂面板里的单剂行：左侧时段与计划时间，右侧已服时间或未服
@@ -1898,7 +2240,9 @@ private fun Cell(
     isToday: Boolean,
     todayTimeLabel: String,
     popKey: Int,
-    onTap: () -> Unit
+    onTap: () -> Unit,
+    // 今天格把屏幕位置报给打卡动作，收尾时盒子缩进这个格子
+    onBounds: ((Rect) -> Unit)? = null
 ) {
     // 今天格打卡：章出现的那一刻才播压回（记录从库里回来晚于点击，不能按点击起播）
     val pop = remember { Animatable(1f) }
@@ -1909,9 +2253,13 @@ private fun Cell(
         }
     }
     val shape = RoundedCornerShape(if (isToday) 10.dp else 8.dp)
+    val boundsMod = if (onBounds != null) {
+        Modifier.onGloballyPositioned { onBounds(it.boundsInRoot()) }
+    } else Modifier
     Box(
         Modifier
             .fillMaxSize()
+            .then(boundsMod)
             .clip(shape)
             .background(if (isToday) TodayFill else Foil)
             .border(
