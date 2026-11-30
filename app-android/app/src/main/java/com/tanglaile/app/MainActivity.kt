@@ -7,6 +7,7 @@ import android.app.TimePickerDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,10 +16,12 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -33,6 +36,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,6 +56,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -90,11 +95,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -257,6 +264,8 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         notifGranted = Reminder.notificationsGranted(this)
         Reminder.ensureChannel(this)
+        // 桌面外观：重装后 alias 会回到默认，按用户的开关重新对一遍
+        Disguise.applyAlias(this)
         scheduleReminders()
         // 冷启动：开了应用锁就先锁着
         unlocked = !AppLock.enabled(this) || LockSession.unlocked
@@ -2392,6 +2401,8 @@ private fun MinePage(
     var showRegimen by remember { mutableStateOf(false) }
     var showSetup by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
+    var showDisguise by remember { mutableStateOf(false) }
+    var disguiseVersion by remember { mutableIntStateOf(0) }
     var lockTick by remember { mutableStateOf(0) }
     var notifyVersion by remember { mutableStateOf(0) }
     val count by remember { dao.observeCount() }.collectAsState(initial = 0)
@@ -2450,6 +2461,17 @@ private fun MinePage(
                     }
                 }
             }
+        }
+    }
+
+    // 桌面图标：选一张图，裁成圆图存在本机；点弹层里的保存才放到桌面
+    val iconLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (Disguise.saveIcon(context, uri)) {
+            disguiseVersion++
+            toast = "图已选好，点保存才放到桌面"
+        } else {
+            toast = "这张图打不开，换一张试试。"
         }
     }
 
@@ -2596,6 +2618,33 @@ private fun MinePage(
                         }
                         Spacer(Modifier.height(8.dp))
                         Text("$count 条记录 · 只在本机 · 0 条上传", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
+                    }
+                }
+
+                // 桌面外观：换图标和名字只影响桌面那条快捷方式，原图标默认保留
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+                        .clickable { showDisguise = true }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("桌面外观", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                remember(disguiseVersion) {
+                                    when {
+                                        !Disguise.hasIcon(context) -> "换张图、改个名字，桌面上看不出它是什么"
+                                        Disguise.hideOriginal(context) -> "「${Disguise.name(context)}」· 原图标已隐藏"
+                                        else -> "「${Disguise.name(context)}」"
+                                    }
+                                },
+                                fontSize = 11.sp, color = Mid
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text("设置 ›", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid)
                     }
                 }
 
@@ -2773,6 +2822,31 @@ private fun MinePage(
                 toast = msg
             },
             onDismiss = { showLockSheet = false }
+        )
+    }
+
+    if (showDisguise) {
+        DisguiseSheet(
+            initialName = remember { Disguise.name(context) },
+            initialHide = remember { Disguise.hideOriginal(context) },
+            iconVersion = disguiseVersion,
+            onPickIcon = {
+                iconLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onSave = { n, hide ->
+                val canPin = Disguise.supported(context)
+                // 桌面还没有那条快捷方式时不藏原图标：两个入口都没了就只能去系统设置里找
+                val pinned = Disguise.shortcutPinned(context)
+                Disguise.save(context, n, hide && canPin && pinned)
+                disguiseVersion++
+                showDisguise = false
+                toast = when {
+                    !canPin -> "已保存；这个桌面不支持自定义图标"
+                    hide && !pinned -> "已保存；确认桌面上的图标后，再回来打开隐藏"
+                    else -> "已保存，桌面上确认「添加」即可"
+                }
+            },
+            onDismiss = { showDisguise = false }
         )
     }
 }
@@ -3293,6 +3367,143 @@ private fun ReminderSheet(
             InkButton("保存") {
                 error = check()
                 if (error == null) onSave(t.trim(), c.trim())
+            }
+        }
+    }
+}
+
+// 桌面外观：系统不允许运行时改应用名和图标，只能给桌面放一条自定义快捷方式；
+// 原图标默认保留，藏起来前必须已经有一条放到桌面的，否则就进不去了
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DisguiseSheet(
+    initialName: String,
+    initialHide: Boolean,
+    iconVersion: Int,
+    onPickIcon: () -> Unit,
+    onSave: (name: String, hideOriginal: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var name by remember { mutableStateOf(initialName) }
+    var hide by remember { mutableStateOf(initialHide) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val canPin = remember { Disguise.supported(context) }
+    val pinned = remember { Disguise.shortcutPinned(context) }
+    val preview = remember(iconVersion) {
+        BitmapFactory.decodeFile(Disguise.iconFile(context).absolutePath)?.asImageBitmap()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 30.dp)
+                .imePadding()
+        ) {
+            Text("桌面外观", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "换一张图、改一个名字，桌面上看不出它是什么。\n设置和通知里仍是「糖来了」。",
+                fontSize = 13.sp, color = Mid, lineHeight = 20.sp
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(58.dp).clip(CircleShape).background(Card),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (preview != null) {
+                        Image(
+                            preview, contentDescription = null,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Text("没图", fontSize = 11.sp, color = Mid)
+                    }
+                }
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Card)
+                            .clickable(onClick = onPickIcon)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            if (preview == null) "选一张图" else "换一张图",
+                            fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Ink
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text("会自动裁成圆图；不选就用现在这张。", fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp)
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Field(name, "桌面名字", { name = it.take(Disguise.MAX_NAME) })
+            if (error != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(error!!, fontSize = 12.5.sp, color = Miss)
+            }
+            Spacer(Modifier.height(16.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Card)
+                    .clickable(enabled = canPin) { hide = !hide }
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "隐藏原来的图标",
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = if (canPin) Ink else Mid
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            when {
+                                !canPin -> "这个桌面不支持添加自定义图标，不能隐藏原图标。"
+                                hide && !pinned -> "保存后先确认桌面上的图标，再回来打开这项。"
+                                hide -> "桌面只剩自定义的那条；设置里仍叫「糖来了」。"
+                                else -> "原来的「糖来了」继续留在桌面。"
+                            },
+                            fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        Modifier.width(42.dp).height(24.dp).clip(CircleShape)
+                            .background(if (hide && canPin) Green else Color(0x331D1D1A))
+                    ) {
+                        val shift by animateDpAsState(if (hide && canPin) 20.dp else 2.dp, label = "knob")
+                        Box(
+                            Modifier.size(20.dp).offset(x = shift, y = 2.dp).clip(CircleShape)
+                                .background(Color(0xFFFBFAF6))
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                if (canPin) "点完会弹「添加到主屏幕」，确认后才出现；改名字或换图再保存一次，桌面过一会儿会跟上。"
+                else "名字与图标会存在这台手机里，等换了支持的桌面再用。",
+                fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp
+            )
+            Spacer(Modifier.height(14.dp))
+            InkButton(if (canPin) "保存并放到桌面" else "保存") {
+                error = if (name.trim().isEmpty()) "名字不能留空。" else null
+                if (error == null) onSave(name.trim(), hide)
             }
         }
     }
