@@ -48,6 +48,9 @@ fun buildReport(
     )
 }
 
+// 报告窗口的显示名：365 天叫「近 1 年」，其余近 N 天
+fun spanLabel(spanDays: Int): String = if (spanDays == 365) "近 1 年" else "近 $spanDays 天"
+
 fun formatRate(rate: Double?): String = when {
     rate == null -> "—"
     rate == rate.toLong().toDouble() -> rate.toLong().toString()

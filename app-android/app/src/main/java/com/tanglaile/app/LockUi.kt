@@ -36,6 +36,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -551,8 +552,11 @@ internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
         }
     }
 
+    // 直接整层打开：输入密码的键盘与返回都要一进来就看得到
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = Paper,
         contentColor = Ink,
         dragHandle = { SheetHandle() }
@@ -607,6 +611,23 @@ internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
                         "new2" -> "和刚才一样才生效。"
                         else -> "确认是你本人在改。"
                     }
+                    // 返回放在标题上方：不再贴着屏幕最底部，手指够得到
+                    if (stage != "new2") {
+                        Text(
+                            if (stage == "new1" && !wasOn) "取消" else "‹ 返回",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    pin = ""; error = null
+                                    stage = if (wasOn) "menu" else "new1"
+                                    if (!wasOn) onDismiss()
+                                }
+                                .padding(vertical = 8.dp),
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Mid
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
                     Text(
                         if (wasOn) "应用锁 · 已开启" else "应用锁 · 关",
                         modifier = Modifier.fillMaxWidth(),
@@ -642,21 +663,6 @@ internal fun LockSheet(onDone: (String) -> Unit, onDismiss: () -> Unit) {
                         onBack = { if (pin.isNotEmpty()) pin = pin.dropLast(1) },
                         keySize = 52.dp
                     )
-                    Spacer(Modifier.height(2.dp))
-                    if (stage != "new2") {
-                        Text(
-                            if (stage == "new1" && !wasOn) "取消" else "返回",
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    pin = ""; error = null
-                                    stage = if (wasOn) "menu" else "new1"
-                                    if (!wasOn) onDismiss()
-                                }
-                                .padding(10.dp),
-                            fontSize = 12.sp, color = Mid
-                        )
-                    }
                 }
             }
         }

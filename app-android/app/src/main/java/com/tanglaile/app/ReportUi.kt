@@ -51,6 +51,7 @@ import com.tanglaile.app.data.DoseDao
 import com.tanglaile.app.data.ReportData
 import com.tanglaile.app.data.buildReport
 import com.tanglaile.app.data.formatRate
+import com.tanglaile.app.data.spanLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -76,9 +77,9 @@ internal fun ReportPage(
     val scope = rememberCoroutineScope()
     var span by remember { mutableStateOf(90) }
     var toast by remember { mutableStateOf<String?>(null) }
-    // 90 天一次读够，切 30 / 90 天不重新查库
+    // 365 天一次读够，切 30 / 90 / 365 天不重新查库
     val records by remember(today) {
-        dao.observeRange(today.minusDays(89).toString(), today.toString())
+        dao.observeRange(today.minusDays(364).toString(), today.toString())
     }.collectAsState(initial = emptyList())
     val recMap = remember(records) { records.groupBy { LocalDate.parse(it.date) } }
     val due = remember(regimens, fallbackMinute) { dueCounter(regimens, fallbackMinute) }
@@ -150,7 +151,7 @@ internal fun ReportPage(
             }
 
             Row(Modifier.padding(horizontal = 22.dp).padding(top = 8.dp)) {
-                listOf(30 to "近 30 天", 90 to "近 90 天").forEach { (v, label) ->
+                listOf(30 to "近 30 天", 90 to "近 90 天", 365 to "近 1 年").forEach { (v, label) ->
                     val on = span == v
                     Box(
                         Modifier
@@ -171,7 +172,7 @@ internal fun ReportPage(
             val rate = data.rate
             Column(Modifier.padding(horizontal = 22.dp).padding(top = 16.dp)) {
                 Text(
-                    "近 ${data.spanDays} 天服药记录",
+                    "${spanLabel(data.spanDays)}服药记录",
                     fontSize = 24.sp, fontWeight = FontWeight.Black, color = Ink
                 )
                 Spacer(Modifier.height(4.dp))
@@ -413,7 +414,7 @@ internal object ReportDoc {
         // 页眉与标题
         drawText(c, p, "服药记录", M, 120f, 26f, mid, SANS_BOLD)
         drawText(c, p, "本机生成 · 未上传", W - M, 120f, 22f, mid, SANS, Paint.Align.RIGHT)
-        drawText(c, p, "近 ${data.spanDays} 天服药依从报告", M, 205f, 52f, ink, SANS_BLACK)
+        drawText(c, p, "${spanLabel(data.spanDays)}服药依从报告", M, 205f, 52f, ink, SANS_BLACK)
         drawText(
             c, p,
             if (data.stats.due == 0) "${data.from.format(R_DATE_FMT)} 起 · 还没有可算的剂次"
@@ -467,60 +468,116 @@ internal object ReportDoc {
         drawText(c, p, streakText, M, 650f, 24f, ink, SANS_BOLD)
 
         // 每日记录
-        drawText(c, p, "每日记录", M, 715f, 24f, mid, SANS_BOLD)
         val n = data.days.size
-        val cols = 15
-        val rows = if (n == 0) 0 else (n + cols - 1) / cols
-        val cellW = 54f
-        val cellH = 44f
-        val gap = 7f
-        val gridX = 220f
         val gridY = 745f
-        for (r in 0 until rows) {
-            val first = r * cols
-            drawText(
-                c, p, data.from.plusDays(first.toLong()).format(R_SHORT_FMT),
-                M, gridY + r * 56f + 30f, 20f, mid, SANS
-            )
-            for (col in 0 until cols) {
-                val idx = first + col
-                if (idx >= n) break
-                val x = gridX + col * (cellW + gap)
-                val y = gridY + r * 56f
-                val st = data.days[idx]
-                val fill = when (st) {
-                    DayState.Taken -> green
-                    DayState.Late -> sugar
-                    DayState.Partial -> 0x33AD5A22
-                    DayState.Missed -> 0x33A6473B
-                    null -> 0x0F1D1D1A
+        val rows: Int
+        val rowH: Float
+        if (n > 120) {
+            // 一年的窗口：一张纸装不下 365 个带字的格子，按月份成行，一格一天只留颜色和记号
+            drawText(c, p, "每月一栏", M, 715f, 24f, mid, SANS_BOLD)
+            val cellW = 24f
+            val cellH = 18f
+            val gapX = 5f
+            val gridX = 200f
+            rowH = 27f
+            var r = 0
+            var idx = 0
+            var d = data.from
+            while (!d.isAfter(data.to)) {
+                drawText(c, p, "${d.monthValue}月", M, gridY + r * rowH + 14f, 18f, mid, SANS)
+                val month = d.monthValue
+                var col = 0
+                while (!d.isAfter(data.to) && d.monthValue == month) {
+                    val st = data.days[idx]
+                    val x = gridX + col * (cellW + gapX)
+                    val y = gridY + r * rowH
+                    val fill = when (st) {
+                        DayState.Taken -> green
+                        DayState.Late -> sugar
+                        DayState.Partial -> 0x33AD5A22
+                        DayState.Missed -> 0x33A6473B
+                        null -> 0x0F1D1D1A
+                    }
+                    val fp = Paint(Paint.ANTI_ALIAS_FLAG)
+                    fp.color = fill
+                    c.drawRoundRect(RectF(x, y, x + cellW, y + cellH), 5f, 5f, fp)
+                    when (st) {
+                        DayState.Late -> drawText(
+                            c, p, "晚", x + cellW - 3f, y + cellH - 3f, 10f,
+                            0xFFF4F5F0.toInt(), SANS_BOLD, Paint.Align.RIGHT
+                        )
+                        DayState.Partial -> drawText(
+                            c, p, "½", x + cellW - 3f, y + cellH - 3f, 10f,
+                            sugar, SANS_BOLD, Paint.Align.RIGHT
+                        )
+                        DayState.Missed -> drawText(
+                            c, p, "×", x + cellW - 3f, y + cellH - 3f, 10f,
+                            miss, SANS_BOLD, Paint.Align.RIGHT
+                        )
+                        else -> Unit
+                    }
+                    idx++
+                    col++
+                    d = d.plusDays(1)
                 }
-                val fp = Paint(Paint.ANTI_ALIAS_FLAG)
-                fp.color = fill
-                c.drawRoundRect(RectF(x, y, x + cellW, y + cellH), 8f, 8f, fp)
-                val onDark = st == DayState.Taken || st == DayState.Late
+                r++
+            }
+            rows = r
+        } else {
+            drawText(c, p, "每日记录", M, 715f, 24f, mid, SANS_BOLD)
+            val cols = 15
+            rows = if (n == 0) 0 else (n + cols - 1) / cols
+            val cellW = 54f
+            val cellH = 44f
+            val gap = 7f
+            val gridX = 220f
+            rowH = 56f
+            for (r in 0 until rows) {
+                val first = r * cols
                 drawText(
-                    c, p, "${data.from.plusDays(idx.toLong()).dayOfMonth}",
-                    x + 7f, y + 20f, 16f, if (onDark) 0xFFF4F5F0.toInt() else ink, SANS
+                    c, p, data.from.plusDays(first.toLong()).format(R_SHORT_FMT),
+                    M, gridY + r * rowH + 30f, 20f, mid, SANS
                 )
-                when (st) {
-                    DayState.Taken -> checkMark(c, x + cellW - 16f, y + cellH - 16f, 15f, 0xFFF4F5F0.toInt())
-                    DayState.Late -> drawText(
-                        c, p, "晚", x + cellW - 6f, y + cellH - 9f, 15f,
-                        0xFFF4F5F0.toInt(), SANS_BOLD, Paint.Align.RIGHT
+                for (col in 0 until cols) {
+                    val idx = first + col
+                    if (idx >= n) break
+                    val x = gridX + col * (cellW + gap)
+                    val y = gridY + r * rowH
+                    val st = data.days[idx]
+                    val fill = when (st) {
+                        DayState.Taken -> green
+                        DayState.Late -> sugar
+                        DayState.Partial -> 0x33AD5A22
+                        DayState.Missed -> 0x33A6473B
+                        null -> 0x0F1D1D1A
+                    }
+                    val fp = Paint(Paint.ANTI_ALIAS_FLAG)
+                    fp.color = fill
+                    c.drawRoundRect(RectF(x, y, x + cellW, y + cellH), 8f, 8f, fp)
+                    val onDark = st == DayState.Taken || st == DayState.Late
+                    drawText(
+                        c, p, "${data.from.plusDays(idx.toLong()).dayOfMonth}",
+                        x + 7f, y + 20f, 16f, if (onDark) 0xFFF4F5F0.toInt() else ink, SANS
                     )
-                    DayState.Partial -> drawText(
-                        c, p, "½", x + cellW - 6f, y + cellH - 9f, 16f,
-                        sugar, SANS_BOLD, Paint.Align.RIGHT
-                    )
-                    DayState.Missed -> crossMark(c, x + cellW - 16f, y + cellH - 16f, 12f, miss)
-                    null -> Unit
+                    when (st) {
+                        DayState.Taken -> checkMark(c, x + cellW - 16f, y + cellH - 16f, 15f, 0xFFF4F5F0.toInt())
+                        DayState.Late -> drawText(
+                            c, p, "晚", x + cellW - 6f, y + cellH - 9f, 15f,
+                            0xFFF4F5F0.toInt(), SANS_BOLD, Paint.Align.RIGHT
+                        )
+                        DayState.Partial -> drawText(
+                            c, p, "½", x + cellW - 6f, y + cellH - 9f, 16f,
+                            sugar, SANS_BOLD, Paint.Align.RIGHT
+                        )
+                        DayState.Missed -> crossMark(c, x + cellW - 16f, y + cellH - 16f, 12f, miss)
+                        null -> Unit
+                    }
                 }
             }
         }
 
         // 图例
-        val legendY = gridY + rows * 56f + 34f
+        val legendY = gridY + rows * rowH + 34f
         var lx = M
         lx = legendItem(c, p, lx, legendY, green, "已服", DayState.Taken)
         lx = legendItem(c, p, lx, legendY, sugar, "延迟", DayState.Late)

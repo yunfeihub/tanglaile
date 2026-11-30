@@ -588,7 +588,8 @@ private fun CheckupHome(
             } else {
                 val abn = latestValues.count { it.abnormal }
                 Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink)
+                    // 最近一次报告是提示性卡片，和记录页「漏服之后」同一套浅暖底
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Sugar.copy(alpha = 0.07f))
                         .clickable { onDetail(latest!!.id) }
                         .padding(horizontal = 18.dp, vertical = 16.dp)
                 ) {
@@ -597,14 +598,14 @@ private fun CheckupHome(
                             Text(
                                 "最近一次 · ${latest!!.institution.ifBlank { "体检" }}",
                                 modifier = Modifier.weight(1f),
-                                fontSize = 11.sp, color = Color(0x99F4F5F0)
+                                fontSize = 12.sp, fontWeight = FontWeight.Bold, color = SugarDeep
                             )
-                            Text("看记录", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD08A5A))
+                            Text("看记录", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
                         }
                         Spacer(Modifier.height(5.dp))
                         Text(
                             "${md(latestDate)} · ${latestValues.count { it.valueText.isNotBlank() }} 项",
-                            fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF4F5F0)
+                            fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -612,13 +613,13 @@ private fun CheckupHome(
                                 abn > 0 -> "$abn 项在参考范围外，记录里标了红"
                                 else -> "都在参考范围里"
                             },
-                            fontSize = 11.5.sp, color = if (abn > 0) Color(0xFFD08A5A) else Color(0x99F4F5F0)
+                            fontSize = 11.5.sp, color = if (abn > 0) SugarDeep else Mid
                         )
                         if (preview.isNotEmpty()) {
                             Spacer(Modifier.height(10.dp))
                             Text(
                                 preview.joinToString(" · "),
-                                fontSize = 12.sp, color = Color(0xFFC9CBC1)
+                                fontSize = 12.sp, color = Mid
                             )
                         }
                     }
@@ -626,7 +627,7 @@ private fun CheckupHome(
             }
 
             Spacer(Modifier.height(12.dp))
-            InkButton("拍报告，自动填写") { onCamera() }
+            InkButton("拍报告，自动填写", container = Navy) { onCamera() }
             Spacer(Modifier.height(10.dp))
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp),
