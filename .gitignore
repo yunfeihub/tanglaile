@@ -20,3 +20,9 @@ Thumbs.db
 # AOCI agent host integration (machine-bound; do not commit)
 .mcp.json
 .mcp.json.backup.*
+
+# 发布签名（绝不入库）
+*.jks
+*.keystore
+keystore.properties
+signing.properties

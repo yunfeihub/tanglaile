@@ -27,6 +27,18 @@ class ReminderReceiver : BroadcastReceiver() {
                 Reminder.post(context, dateIso, slot)
                 reschedule(context)
             }
+
+            Reminder.ACTION_TEST -> {
+                // 试发：定时转到后台再发，和真提醒走同一条路
+                Reminder.post(
+                    context,
+                    LocalDate.now().toString(),
+                    0,
+                    intent.getStringExtra(Reminder.EXTRA_TITLE),
+                    intent.getStringExtra(Reminder.EXTRA_CONTENT),
+                    demo = true,
+                )
+            }
         }
     }
 

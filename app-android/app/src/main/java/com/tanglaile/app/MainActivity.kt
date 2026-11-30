@@ -1,6 +1,7 @@
 package com.tanglaile.app
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlarmManager
 import android.app.TimePickerDialog
 import android.content.ComponentName
@@ -174,7 +175,6 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 internal val Bg = Color(0xFFE9EAE4)
-internal val Foil = Color(0xFFEDEEE8)
 internal val Card = Color(0xFFF4F5F0)
 internal val Paper = Color(0xFFFAFBF7)
 internal val Ink = Color(0xFF1D1D1A)
@@ -183,6 +183,7 @@ internal val Faint = Color(0xFFB9BAB2)
 internal val Sugar = Color(0xFFAD5A22)
 internal val SugarDeep = Color(0xFF8F4A1F)
 internal val Green = Color(0xFF5E7A57)
+internal val Navy = Color(0xFF2A3A55)
 internal val Miss = Color(0xFFA6473B)
 // 「看分析」卡底：按依从率分档的深色底，文字一律奶白，保证对比度
 internal val AdhGood = Color(0xFF3C5A3D)
@@ -333,7 +334,7 @@ private fun NotifGate(onRefresh: () -> Unit) {
             Text("先打开提醒", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Ink)
             Spacer(Modifier.height(8.dp))
             Text(
-                "不开通知，提醒就不会响，所以这一步不能跳过。\n通知里只有一句「该吃糖了」，不带药名，也不出现 HIV。",
+                "不开通知，提醒就不会响，所以这一步不能跳过。\n通知里只写你设定的那句话，不带药名，也不带病名。",
                 fontSize = 14.sp, color = Mid, lineHeight = 22.sp
             )
 
@@ -956,10 +957,13 @@ private fun TodayPage(
                         Stamp(15.dp)
                         Spacer(Modifier.width(5.dp))
                         Text("已服", fontSize = 11.sp, color = Mid)
-                        Spacer(Modifier.width(14.dp))
-                        Box(Modifier.graphicsLayer { alpha = 0.4f }) { Stamp(15.dp) }
-                        Spacer(Modifier.width(5.dp))
-                        Text("部分", fontSize = 11.sp, color = Mid)
+                        // 一天一剂的人不会出现「部分完成」，图例跟着方案走
+                        if (!single) {
+                            Spacer(Modifier.width(14.dp))
+                            Box(Modifier.graphicsLayer { alpha = 0.4f }) { Stamp(15.dp) }
+                            Spacer(Modifier.width(5.dp))
+                            Text("部分", fontSize = 11.sp, color = Mid)
+                        }
                         Spacer(Modifier.width(14.dp))
                         MissMark(13.dp)
                         Spacer(Modifier.width(5.dp))
@@ -2261,18 +2265,15 @@ private fun Cell(
             .fillMaxSize()
             .then(boundsMod)
             .clip(shape)
-            .background(if (isToday) TodayFill else Foil)
-            .border(
-                width = 1.dp,
-                color = if (isToday) Green.copy(alpha = 0.35f) else Color(0x0F1D1D1A),
-                shape = shape
-            )
+            // 只有今天格有淡绿底；其余日子不画格子框
+            .background(if (isToday) TodayFill else Color.Transparent)
             .clickable(enabled = isToday, onClick = onTap),
         contentAlignment = Alignment.Center
     ) {
         Text(
             "$day",
-            modifier = Modifier.align(Alignment.TopStart).padding(start = 6.dp, top = 5.dp),
+            // 日期、星期、印章走同一条竖线
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 5.dp),
             fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0x851D1D1A)
         )
         if (!isToday) {
@@ -2303,7 +2304,10 @@ private fun Cell(
             ) {
                 if (state != null && state != DayState.Missed) {
                     Box(Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }) {
-                        Stamp(22.dp)
+                        // 多剂只记了一部分：和别的日子一样用淡章
+                        Box(Modifier.graphicsLayer { alpha = if (state == DayState.Partial) 0.4f else 1f }) {
+                            Stamp(22.dp)
+                        }
                     }
                 } else {
                     Box(
@@ -2704,7 +2708,12 @@ private fun MinePage(
                 showReminder = false
                 toast = "提醒文字已更新"
             },
-            onTest = { t, c -> Reminder.post(context, today.toString(), 0, t, c) },
+            // 定时转到后台再发，并回到桌面：这样测到的才是真提醒那一路
+            onTest = { t, c ->
+                Reminder.scheduleTest(context, t, c)
+                showReminder = false
+                (context as? Activity)?.moveTaskToBack(true)
+            },
             onDismiss = { showReminder = false }
         )
     }
@@ -3233,7 +3242,6 @@ private fun ReminderSheet(
     var t by remember { mutableStateOf(initialTitle) }
     var c by remember { mutableStateOf(initialContent) }
     var error by remember { mutableStateOf<String?>(null) }
-    var sent by remember { mutableStateOf(false) }
     fun check(): String? = when {
         t.isBlank() -> "标题不能空着。"
         c.isBlank() -> "内容不能空着。"
@@ -3255,7 +3263,7 @@ private fun ReminderSheet(
         ) {
             Text("提醒文字", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
             Spacer(Modifier.height(6.dp))
-            Text("通知里只出现这两行；不带药名，也不出现 HIV。", fontSize = 13.sp, color = Mid)
+            Text("通知里只出现这两行。", fontSize = 13.sp, color = Mid)
             Spacer(Modifier.height(16.dp))
             Field(t, "标题", { t = it })
             Spacer(Modifier.height(10.dp))
@@ -3269,19 +3277,18 @@ private fun ReminderSheet(
             Box(
                 Modifier.fillMaxWidth().clickable {
                     error = check()
-                    if (error == null) {
-                        onTest(t.trim(), c.trim())
-                        sent = true
-                    }
+                    if (error == null) onTest(t.trim(), c.trim())
                 }.padding(vertical = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text("先发一条测试", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Sugar)
             }
-            if (sent) {
-                Text("已发一条，看看通知栏。", modifier = Modifier.fillMaxWidth(), fontSize = 11.5.sp, color = Green, textAlign = TextAlign.Center)
-                Spacer(Modifier.height(4.dp))
-            }
+            Text(
+                "点完会回到桌面，5 秒后响一条。",
+                modifier = Modifier.fillMaxWidth(), fontSize = 11.5.sp, color = Mid,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(4.dp))
             Spacer(Modifier.height(10.dp))
             InkButton("保存") {
                 error = check()
@@ -3335,12 +3342,17 @@ internal fun Field(
 }
 
 @Composable
-internal fun InkButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+internal fun InkButton(
+    text: String,
+    enabled: Boolean = true,
+    container: Color = Ink,
+    onClick: () -> Unit
+) {
     Box(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(if (enabled) Ink else Ink.copy(alpha = 0.35f))
+            .background(if (enabled) container else container.copy(alpha = 0.35f))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 13.dp),
         contentAlignment = Alignment.Center

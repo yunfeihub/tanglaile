@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -19,14 +21,19 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 
 // 按方案里每一剂的时间各排一个提醒：调度、通知、文字设置。
-// 通知里只有一句「该吃糖了」，不带药名、不带 HIV；点「吃过了」写对应那一剂的记录。
+// 通知里只有一句「该吃糖了」，不带药名、不带病名；点「吃过了」写对应那一剂的记录。
 object Reminder {
-    const val CHANNEL_ID = "dose_reminder"
+    // 渠道属性创建后改不了；要开振动只能换一个 id 重建（旧 id 会被系统记住原设置）
+    const val CHANNEL_ID = "dose_reminder_v4"
+    private val LEGACY_CHANNEL_IDS = listOf("dose_reminder", "dose_reminder_v2", "dose_reminder_v3")
     const val ACTION_REMIND = "com.tanglaile.app.action.REMIND"
     const val ACTION_TAKEN = "com.tanglaile.app.action.TAKEN"
     const val ACTION_DISMISS = "com.tanglaile.app.action.DISMISS"
+    const val ACTION_TEST = "com.tanglaile.app.action.TEST"
     const val EXTRA_DATE = "date"
     const val EXTRA_SLOT = "slot"
+    const val EXTRA_TITLE = "test_title"
+    const val EXTRA_CONTENT = "test_content"
 
     private const val MAX_SLOTS = 4
     private const val NOTIF_ID = 220
@@ -56,10 +63,20 @@ object Reminder {
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        LEGACY_CHANNEL_IDS.forEach { nm.deleteNotificationChannel(it) }
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            // 吃药是要人停下手头事的那类提醒：声音走闹钟流（USAGE_ALARM），
+            // 免得被系统的通知淡化/静音按住；声音仍显式写成系统默认通知音
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
             val ch = NotificationChannel(CHANNEL_ID, "服药提醒", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "按方案时间，每剂各提醒一次；可通过通知按钮直接打卡"
+                setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), attrs)
                 setShowBadge(true)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 400, 180, 400)
             }
             nm.createNotificationChannel(ch)
         }
@@ -137,6 +154,32 @@ object Reminder {
         }
     }
 
+    // 试发不能在应用里直接发：MIUI 会把应用自己在前台时发的那条按静默处理，
+    // 测不出真实提醒响不响。改成 5 秒后由闹钟转到后台的接收器去发，和真提醒同一条路。
+    fun scheduleTest(context: Context, title: String, content: String) {
+        val am = context.getSystemService(AlarmManager::class.java) ?: return
+        val show = PendingIntent.getActivity(
+            context, 10,
+            Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val pi = PendingIntent.getBroadcast(
+            context, 20,
+            Intent(context, ReminderReceiver::class.java).apply {
+                action = ACTION_TEST
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_CONTENT, content)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val at = System.currentTimeMillis() + 5_000
+        if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi)
+        } else {
+            am.set(AlarmManager.RTC_WAKEUP, at, pi)
+        }
+    }
+
     // titleOverride / contentOverride 只给「试发」用：按弹层里还没保存的文字发一条
     fun post(
         context: Context,
@@ -144,6 +187,7 @@ object Reminder {
         slot: Int,
         titleOverride: String? = null,
         contentOverride: String? = null,
+        demo: Boolean = false,
     ) {
         if (!notificationsGranted(context)) return
         ensureChannel(context)
@@ -167,7 +211,7 @@ object Reminder {
             Intent(context, DoseActionReceiver::class.java).setAction(ACTION_DISMISS),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val n = NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_dose)
             .setContentTitle(titleText)
             .setContentText(contentText)
@@ -175,10 +219,15 @@ object Reminder {
             .setContentIntent(open)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .addAction(0, "吃过了", taken)
-            .addAction(0, "稍后再说", later)
-            .build()
-        NotificationManagerCompat.from(context).notify(NOTIF_ID + slot, n)
+            // 服药是提醒类通知：显式标出来，别被系统当成普通推送压掉
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE)
+        // 试发只是听个响，不给「吃过了」按钮，免得误点记上一剂
+        if (!demo) {
+            builder.addAction(0, "吃过了", taken)
+            builder.addAction(0, "稍后再说", later)
+        }
+        NotificationManagerCompat.from(context).notify(NOTIF_ID + slot, builder.build())
     }
 
     fun cancel(context: Context, slot: Int? = null) {
