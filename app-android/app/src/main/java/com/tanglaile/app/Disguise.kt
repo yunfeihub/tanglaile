@@ -63,6 +63,23 @@ object Disguise {
         true
     }.getOrDefault(false)
 
+    // MIUI 给「往桌面添加快捷方式」压了一个特殊权限（AppOps 10017），默认是拒绝；
+    // 桌面收到请求会静默失败。这里直接打开系统的应用权限页，让用户自己允许。
+    fun openShortcutPermission(context: Context) {
+        val editor = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+            setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
+            putExtra("extra_pkgname", context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val fallback = Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(editor) }.isFailure) {
+            runCatching { context.startActivity(fallback) }
+        }
+    }
+
     // 已经放到桌面的那条才算数：没放就先别藏原图标，免得两个入口都没了
     fun shortcutPinned(context: Context): Boolean =
         context.getSystemService(ShortcutManager::class.java)

@@ -2833,6 +2833,7 @@ private fun MinePage(
             onPickIcon = {
                 iconLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
+            onOpenPermission = { Disguise.openShortcutPermission(context) },
             onSave = { n, hide ->
                 val canPin = Disguise.supported(context)
                 // 桌面还没有那条快捷方式时不藏原图标：两个入口都没了就只能去系统设置里找
@@ -2844,6 +2845,15 @@ private fun MinePage(
                     !canPin -> "已保存；这个桌面不支持自定义图标"
                     hide && !pinned -> "已保存；确认桌面上的图标后，再回来打开隐藏"
                     else -> "已保存，桌面上确认「添加」即可"
+                }
+                // 桌面拒绝时是静默的：过 2.5 秒还是没固定住，就告诉用户差的是哪个权限
+                if (canPin && !pinned) {
+                    scope.launch {
+                        delay(2500)
+                        if (!Disguise.shortcutPinned(context)) {
+                            toast = "桌面没加上：再打开「桌面外观」可去允许「桌面快捷方式」"
+                        }
+                    }
                 }
             },
             onDismiss = { showDisguise = false }
@@ -3381,6 +3391,7 @@ private fun DisguiseSheet(
     initialHide: Boolean,
     iconVersion: Int,
     onPickIcon: () -> Unit,
+    onOpenPermission: () -> Unit,
     onSave: (name: String, hideOriginal: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -3504,6 +3515,20 @@ private fun DisguiseSheet(
             InkButton(if (canPin) "保存并放到桌面" else "保存") {
                 error = if (name.trim().isEmpty()) "名字不能留空。" else null
                 if (error == null) onSave(name.trim(), hide)
+            }
+            // MIUI 默认关着「桌面快捷方式」这个权限，不打开的话桌面会静默失败
+            if (!pinned && canPin) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "桌面没加上？点这里去允许「桌面快捷方式」",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenPermission)
+                        .padding(vertical = 6.dp),
+                    fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = SugarDeep,
+                    textAlign = TextAlign.Center
+                )
             }
         }
     }
