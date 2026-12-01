@@ -2575,52 +2575,6 @@ private fun MinePage(
                     }
                 }
 
-                // 备份卡：深底，与原型一致
-                Spacer(Modifier.height(12.dp))
-                Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink)
-                        .padding(horizontal = 16.dp, vertical = 14.dp)
-                ) {
-                    Column {
-                        Row(Modifier.fillMaxWidth()) {
-                            Text("备份", modifier = Modifier.weight(1f), fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
-                            Text("不含姓名与诊断", fontSize = 9.5.sp, color = Color(0x73F2F3EC))
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "密码加密。换机时同一份文件就能恢复。\n密码丢了就解不开，提示帮你回忆。",
-                            fontSize = 11.sp, color = Color(0x99F2F3EC), lineHeight = 17.sp
-                        )
-                        Spacer(Modifier.height(11.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(
-                                Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(Color(0xFFE9C9A8))
-                                    .clickable { showExport = true }
-                                    .padding(vertical = 9.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("导出备份", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF201A14))
-                            }
-                            Box(
-                                Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .border(1.dp, Color(0x4DF2F3EC), RoundedCornerShape(9.dp))
-                                    .clickable { openLauncher.launch(arrayOf("*/*")) }
-                                    .padding(vertical = 9.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("从备份恢复", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text("$count 条记录 · 只在本机 · 0 条上传", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
-                    }
-                }
-
                 // 桌面外观：换图标和名字只影响桌面那条快捷方式，原图标默认保留
                 Spacer(Modifier.height(12.dp))
                 Box(
@@ -2671,6 +2625,52 @@ private fun MinePage(
                             fontSize = 11.sp, fontWeight = FontWeight.Bold,
                             color = if (lockOn) Green else Mid
                         )
+                    }
+                }
+
+                // 备份卡放最后：深底，和上面的浅卡隔开，也压住整页
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Column {
+                        Row(Modifier.fillMaxWidth()) {
+                            Text("备份", modifier = Modifier.weight(1f), fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
+                            Text("不含姓名与诊断", fontSize = 9.5.sp, color = Color(0x73F2F3EC))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "密码加密。换机时同一份文件就能恢复。\n密码丢了就解不开，提示帮你回忆。",
+                            fontSize = 11.sp, color = Color(0x99F2F3EC), lineHeight = 17.sp
+                        )
+                        Spacer(Modifier.height(11.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color(0xFFE9C9A8))
+                                    .clickable { showExport = true }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("导出备份", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF201A14))
+                            }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .border(1.dp, Color(0x4DF2F3EC), RoundedCornerShape(9.dp))
+                                    .clickable { openLauncher.launch(arrayOf("*/*")) }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("从备份恢复", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF2F3EC))
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("$count 条记录 · 只在本机 · 0 条上传", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
                     }
                 }
 
