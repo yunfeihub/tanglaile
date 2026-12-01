@@ -34,6 +34,34 @@ class ReportStatsTest {
         assertEquals(4, report.streak.days) // 11-06 → 11-09
     }
 
+    // 失败事件和统计同一口径：补记早于开始使用日照列；今天没到点的不列；方案范围外的旧剂次不算
+    // 失败事件和统计同一口径：补记早于开始使用日照列；今天没到点的不列；方案范围外的旧剂次不算
+    @Test
+    fun failuresFollowTheSameRulesAsCounts() {
+        val before = LocalDate.of(2026, 10, 30) // 开始使用前，但在报告窗口内
+        val recMap = buildMap {
+            put(before, listOf(DoseRecord(before.toString(), 0, "LATE", 22 * 60 + 58)))
+            for (d in 1..8) {
+                val date = start.plusDays((d - 1).toLong())
+                put(date, listOf(DoseRecord(date.toString(), 0, "TAKEN", 1320)))
+            }
+            // 昨天只有越界的 slot 1：按漏服算
+            put(today.minusDays(1), listOf(DoseRecord(today.minusDays(1).toString(), 1, "TAKEN", 1320)))
+        }
+        val report = buildReport(recMap, today, start, spanDays = 30, planText = "22:00", due = one,
+            planTimes = { listOf(1320) })
+        assertEquals(10, report.stats.due) // 补记 1 + 8 天按时 + 昨天漏 1
+        assertEquals(1, report.stats.late)
+        assertEquals(1, report.stats.missed)
+        assertEquals(
+            listOf(
+                DoseFailure(today.minusDays(1), "漏服", "", "未补服"),
+                DoseFailure(before, "延迟 58 分", "", "22:58 补服"),
+            ),
+            report.failures,
+        )
+    }
+
     @Test
     fun emptyReportHasNoRate() {
         val report = buildReport(emptyMap(), today, today, spanDays = 90, planText = "22:00", due = one)

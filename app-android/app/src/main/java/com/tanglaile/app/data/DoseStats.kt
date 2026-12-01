@@ -44,9 +44,11 @@ fun dayStateFor(
     // 补记可以早于开始使用日（共识 22）：这样的日子有记录就照常显示、照常进统计；
     // 没有记录才留白，不把「开始使用前」的未知日子当成漏服
     if (date.isBefore(startDate) && recs.isEmpty()) return null
-    val taken = takenCount(recs)
-    val late = recs.any { it.status == "LATE" }
-    val explicitMissed = recs.any { it.status == "MISSED" }
+    // 只认当天方案范围内的剂次：方案从两次改成一次后，旧的 slot 1 记录不替 slot 0 顶数
+    val inRange = recs.filter { it.slot in 0 until due }
+    val taken = inRange.count { it.status != "MISSED" }
+    val late = inRange.any { it.status == "LATE" }
+    val explicitMissed = inRange.any { it.status == "MISSED" }
     return when {
         taken >= due -> if (late) DayState.Late else DayState.Taken
         date == today -> when {
