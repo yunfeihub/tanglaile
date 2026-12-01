@@ -26,3 +26,6 @@ Thumbs.db
 *.keystore
 keystore.properties
 signing.properties
+
+# 公众号二维码原图（打包进 res 的那份才是发布用的）
+公众号二维码/

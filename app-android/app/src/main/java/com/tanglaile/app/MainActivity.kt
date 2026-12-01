@@ -151,6 +151,7 @@ import com.tanglaile.app.data.Regimen
 import com.tanglaile.app.data.RegimenDao
 import com.tanglaile.app.data.RegimenPreset
 import com.tanglaile.app.data.Streak
+import com.tanglaile.app.data.Update
 import com.tanglaile.app.data.componentsText
 import com.tanglaile.app.data.presetFor
 import com.tanglaile.app.data.toPlan
@@ -269,11 +270,16 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        notifGranted = Reminder.notificationsGranted(this)
+        // 演示包：先灌模拟数据、跳过通知门槛，专供录屏；正式包不受影响
+        if (BuildConfig.DEMO) DemoSeed.ensure(this)
+        notifGranted = BuildConfig.DEMO || Reminder.notificationsGranted(this)
         Reminder.ensureChannel(this)
-        // 桌面外观：重装后 alias 会回到默认，按用户的开关重新对一遍
-        Disguise.applyAlias(this)
-        scheduleReminders()
+        // 桌面外观：重装后 alias 会回到默认，按用户的开关重新对一遍。
+        // 演示包不跑：alias 在清单里按 namespace 命名（.HomeEntry），演示包名不同，系统会判它不存在
+        if (!BuildConfig.DEMO) {
+            Disguise.applyAlias(this)
+            scheduleReminders()
+        }
         // 冷启动：开了应用锁就先锁着
         unlocked = !AppLock.enabled(this) || LockSession.unlocked
         setContent {
@@ -319,6 +325,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 演示包不设门槛：录屏时直接进主界面
+        if (BuildConfig.DEMO) return
         // 用户可能去系统设置里开了通知/精确闹钟，回到前台时刷新门槛状态
         notifGranted = Reminder.notificationsGranted(this)
         if (notifGranted) scheduleReminders()
@@ -542,6 +550,22 @@ fun App() {
     var shown by remember { mutableStateOf(curMonth) }
     // 正式报告是全屏页：进去后隐藏底栏，像一份文书而不是第六个 tab
     var showReport by remember { mutableStateOf(false) }
+    // 关于我们也是全屏页，从我的页最底部进入
+    var showAbout by remember { mutableStateOf(false) }
+    // 更新：冷启动静默查一次，同一版本只弹一次，之后只留关于入口的小红点
+    var updateInfo by remember { mutableStateOf<Update.Info?>(null) }
+    var showUpdate by remember { mutableStateOf(false) }
+    val versionName = BuildConfig.VERSION_NAME
+    LaunchedEffect(Unit) {
+        if (!BuildConfig.DEMO && Update.due(context)) {
+            val info = Update.fetchLatest()
+            Update.markChecked(context)
+            if (info != null && Update.isNewer(info.version, versionName)) {
+                updateInfo = info
+                if (Update.dismissedVersion(context) != info.version) showUpdate = true
+            }
+        }
+    }
     val canPrev = shown > firstMonth
     val canNext = shown < curMonth
 
@@ -551,8 +575,12 @@ fun App() {
     }.collectAsState(initial = emptyList())
     val recMap = remember(records) { records.groupBy { LocalDate.parse(it.date) } }
 
-    // 报告页用 -1 当页面键：点报告 = 文书从纸上落下；切 tab = 顺着 tab 的方向轻推一下
-    val pageKey = if (showReport) -1 else tab
+    // 报告页用 -1、关于页用 -2 当页面键：全屏页从纸上落下；切 tab = 顺着 tab 的方向轻推一下
+    val pageKey = when {
+        showReport -> -1
+        showAbout -> -2
+        else -> tab
+    }
 
     // 打卡动作「合上」盖在整屏之上（含底栏），所以放在根 Box 里
     var checkin by remember { mutableStateOf<CheckinReq?>(null) }
@@ -567,7 +595,7 @@ fun App() {
                 AnimatedContent(
                     targetState = pageKey,
                     transitionSpec = {
-                        if (targetState == -1 || initialState == -1) {
+                        if (targetState < 0 || initialState < 0) {
                             (fadeIn(tween(240, delayMillis = 40), initialAlpha = 0f) +
                                 scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.985f)) togetherWith
                                 fadeOut(tween(120))
@@ -584,6 +612,13 @@ fun App() {
                             today = today, startDate = startDate, dao = dao,
                             regimens = regimens, fallbackMinute = fallbackMinute,
                             onClose = { showReport = false }
+                        )
+                        -2 -> AboutPage(
+                            version = versionName,
+                            updateInfo = updateInfo,
+                            onBack = { showAbout = false },
+                            onShowUpdate = { showUpdate = true },
+                            onFound = { info -> updateInfo = info }
                         )
                         1 -> RecordPage(
                             today = today, startDate = startDate, shown = shown,
@@ -606,6 +641,8 @@ fun App() {
                         4 -> MinePage(
                             today = today, dao = dao, regimenDao = regimenDao, plan = planToday,
                             fallbackMinute = fallbackMinute, scope = scope,
+                            updateAvailable = updateInfo?.let { Update.isNewer(it.version, versionName) } == true,
+                            onOpenAbout = { showAbout = true },
                             onImported = { startDate = Meta.startDate(context) }
                         )
                         else -> TodayPage(
@@ -625,7 +662,7 @@ fun App() {
                     }
                 }
             }
-            if (!showReport) TabBar(selected = tab, onSelect = { tab = it })
+            if (!showReport && !showAbout) TabBar(selected = tab, onSelect = { tab = it })
         }
     checkin?.let { req ->
         val slotMinute = planToday.times.getOrElse(req.slot) { planToday.times.firstOrNull() ?: 0 }
@@ -646,6 +683,10 @@ fun App() {
                 checkinPop++
             }
         )
+    }
+    // 新版本提示：弹窗本身处理下载与安装，关掉后红点留在关于入口
+    updateInfo?.let { info ->
+        if (showUpdate) UpdatePrompt(info, versionName, onDismiss = { showUpdate = false })
     }
     }
 }
@@ -2444,6 +2485,8 @@ private fun MinePage(
     plan: Plan,
     fallbackMinute: Int,
     scope: CoroutineScope,
+    updateAvailable: Boolean,
+    onOpenAbout: () -> Unit,
     onImported: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -2743,6 +2786,23 @@ private fun MinePage(
                     modifier = Modifier.padding(horizontal = 4.dp),
                     fontSize = 10.5.sp, color = Mid, lineHeight = 17.sp
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenAbout)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("关于我们", fontSize = 10.5.sp, color = Mid)
+                    if (updateAvailable) {
+                        Spacer(Modifier.width(5.dp))
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFFA6473B)))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text("v${BuildConfig.VERSION_NAME} ›", fontSize = 10.5.sp, color = Faint)
+                }
                 Spacer(Modifier.height(16.dp))
             }
         }
