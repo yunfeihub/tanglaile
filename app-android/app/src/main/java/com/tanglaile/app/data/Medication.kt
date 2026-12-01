@@ -9,6 +9,10 @@ val MED_COMPONENTS = listOf(
     MedComponent("3TC", "拉米夫定", "拉米夫定"),
     MedComponent("EFV", "依非韦伦", "依非韦伦"),
     MedComponent("AZT", "齐多夫定", "齐多夫定"),
+    MedComponent("DTG", "多替拉韦", "多替拉韦钠"),
+    // 克力芝是复方单片，说明书按这个产品本身走
+    MedComponent("LPVR", "克力芝", "洛匹那韦/利托那韦"),
+    MedComponent("RPV", "利匹韦林", "盐酸利匹韦林"),
 )
 
 fun componentLabel(key: String): String =

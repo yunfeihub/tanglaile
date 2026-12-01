@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -2863,7 +2865,7 @@ private fun MinePage(
 
 // 方案弹层：替拉依 / 齐拉依 / 自定义。预设绑定次数与成分，时间与每剂片数可改。
 // 说明书按成分走，跟「替拉依」这种合并叫法无关。
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun RegimenSheet(
     initial: Plan,
@@ -3067,18 +3069,21 @@ private fun RegimenSheet(
                 Spacer(Modifier.height(2.dp))
                 Text("由预设决定，不能单独改。", fontSize = 11.sp, color = Mid)
             } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     MED_COMPONENTS.forEach { c ->
                         val on = c.key in comps
                         Box(
                             Modifier
-                                .weight(1f)
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(if (on) SugarDeep else Color(0x0F1D1D1A))
                                 .clickable {
                                     comps = if (on) comps - c.key else comps + c.key
                                 }
-                                .padding(vertical = 9.dp),
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
