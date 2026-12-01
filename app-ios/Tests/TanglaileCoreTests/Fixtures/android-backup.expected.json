@@ -1,0 +1,12 @@
+{
+  "rawPassword": "  ＡＢＣ糖来了 123  ",
+  "normalizedPassword": "ABC糖来了 123",
+  "iterations": 200000,
+  "startDate": "2026-11-25",
+  "recordCount": 3,
+  "regimenCount": 2,
+  "checkupCount": 1,
+  "nextCheckupDate": "2027-02-20",
+  "nextCheckupItems": "病载 + CD4",
+  "hint": "第一次吃糖的那天"
+}

@@ -30,6 +30,18 @@ signing.properties
 # 公众号二维码原图（打包进 res 的那份才是发布用的）
 公众号二维码/
 
+# iOS（app-ios）构建产物与本地状态
+app-ios/.build/
+app-ios/.swiftpm/
+app-ios/*.xcodeproj
+app-ios/*.xcworkspace
+app-ios/DerivedData/
+app-ios/Pods/
+app-ios/build/
+# SPM 的 Package.resolved 要提交（锁依赖版本），别加进来
+__pycache__/
+*.pyc
+
 # 公众号文章的稿子与配图（本地工作目录，发布前不入库）
 公众号-世界艾滋病日/
 

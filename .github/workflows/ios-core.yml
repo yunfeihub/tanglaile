@@ -1,0 +1,69 @@
+name: core
+
+# 纯逻辑层的编译与测试。
+#
+# 这一层没有任何 UI / UIKit / SwiftUI 依赖，跑的是 macOS runner 上真正的 Swift 工具链，
+# 不需要签名、不需要模拟器，因此最快也最不容易假绿。
+# 本机（Windows）没有 Swift 工具链，这就是目前唯一的编译验证手段——
+# 推送后看 Actions 是否变绿，是这一阶段唯一的「验收」。
+
+on:
+  push:
+    paths:
+      - 'app-ios/**'
+      - '.github/workflows/ios-core.yml'
+  pull_request:
+    paths:
+      - 'app-ios/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ios-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 先跑轻量的一致性检查：只用 Python 标准库，几秒钟。
+  # 它验证的是「单测里钉的期望值对不对」，和 Swift 编译是两件事，
+  # 分开跑才能在红的时候一眼看出是期望写错了还是代码编译不过。
+  expectations:
+    name: 期望值一致性
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 用参考实现核对单测期望
+        run: python3 app-ios/Tools/verify_test_expectations.py
+
+      - name: 核对历法与统计口径常量
+        run: python3 app-ios/Tools/crosscheck_swift_expectations.py
+
+  test:
+    name: swift test
+    runs-on: macos-14
+    needs: expectations
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 打印环境
+        run: |
+          swift --version
+          sw_vers
+
+      # 备份层用的是 CryptoKit 与 Security（Apple 平台专用），
+      # 所以只在 macOS 上跑，不去追 Linux 兼容——那会为了跨平台把加密代码改得两边都不像。
+      - name: 编译并跑单测
+        working-directory: app-ios
+        shell: bash
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee /tmp/swift-test.log
+
+      - name: 失败时把日志贴进摘要
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '```'
+            tail -n 200 /tmp/swift-test.log || echo '(没有日志)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
