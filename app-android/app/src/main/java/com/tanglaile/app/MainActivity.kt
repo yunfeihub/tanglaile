@@ -650,6 +650,17 @@ fun App() {
     }
 }
 
+// 倒计时说人话：一小时内只报分钟，整点报小时，其余「X 小时 Y 分」
+private fun durationText(mins: Int): String {
+    val h = mins / 60
+    val m = mins % 60
+    return when {
+        h == 0 -> "$m 分钟"
+        m == 0 -> "$h 小时"
+        else -> "$h 小时 $m 分"
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TodayPage(
@@ -754,7 +765,7 @@ private fun TodayPage(
                     (rec?.takenMinuteOfDay?.let { "%02d:%02d".format(it / 60, it % 60) } ?: "已记")
                 slot == pickSlot && t > nowMinute -> {
                     val mins = t - nowMinute
-                    "${slotPart(t)} ${slotTimeText(t)} 还有 " + if (mins <= 90) "$mins 分钟" else "${mins / 60} 小时"
+                    "${slotPart(t)} ${slotTimeText(t)} 还有 ${durationText(mins)}"
                 }
                 t < nowMinute -> "${slotPart(t)} ${slotTimeText(t)} 过点了"
                 else -> "${slotPart(t)} ${slotTimeText(t)}"
@@ -830,7 +841,7 @@ private fun TodayPage(
                         Text(
                             when {
                                 takenToday -> "${slotTakenAt(0)?.format(TIME_FMT)} 记录，点 ${today.dayOfMonth} 号那格可以撤销。"
-                                minutesToNext != null && minutesToNext >= 0 -> "还有 $minutesToNext 分钟。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
+                                minutesToNext != null && minutesToNext >= 0 -> "还有 ${durationText(minutesToNext)}。点 ${today.dayOfMonth} 号那格，把糖吃掉。"
                                 else -> "过点了。点 ${today.dayOfMonth} 号那格，把糖补上。"
                             },
                             fontSize = 13.sp, color = Mid
