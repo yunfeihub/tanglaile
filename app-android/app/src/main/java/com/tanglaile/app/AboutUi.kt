@@ -79,11 +79,17 @@ internal fun AboutPage(
 
             Column(Modifier.padding(horizontal = 18.dp).padding(top = 18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(
-                        painter = painterResource(R.mipmap.ic_launcher),
-                        contentDescription = null,
-                        modifier = Modifier.size(52.dp).clip(RoundedCornerShape(12.dp))
-                    )
+                    // 自适应图标是 XML，painterResource 加载不了；用纸底 + 前景矢量拼出同一枚图标
+                    Box(
+                        Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFFEDEEE8)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_launcher_foreground),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(0.82f)
+                        )
+                    }
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("糖来了", fontSize = 19.sp, fontWeight = FontWeight.Black, color = Ink)
@@ -131,7 +137,8 @@ internal fun AboutPage(
                 AboutCard {
                     Row(
                         Modifier.fillMaxWidth().clickable(enabled = !checking) {
-                            scope.launch {
+                            // 已经发现新版本时，这一行直接开更新弹窗，而不是再查一遍
+                            if (hasNew) onShowUpdate() else scope.launch {
                                 checking = true
                                 checkMsg = null
                                 val info = Update.fetchLatest()
