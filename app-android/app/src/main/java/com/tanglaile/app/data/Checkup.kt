@@ -59,6 +59,18 @@ interface CheckupDao {
     @Query("SELECT * FROM checkup_values")
     fun observeValues(): Flow<List<CheckupValue>>
 
+    @Query("SELECT COUNT(*) FROM checkup_records")
+    fun observeRecordCount(): Flow<Int>
+
+    @Query("SELECT * FROM checkup_records ORDER BY date DESC, id DESC")
+    suspend fun allRecords(): List<CheckupRecord>
+
+    @Query("SELECT * FROM checkup_values ORDER BY id")
+    suspend fun allValues(): List<CheckupValue>
+
+    @Query("DELETE FROM checkup_records")
+    suspend fun deleteAllRecords()
+
     @Query("SELECT * FROM checkup_values WHERE recordId = :recordId ORDER BY id")
     suspend fun valuesOf(recordId: Long): List<CheckupValue>
 

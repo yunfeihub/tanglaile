@@ -47,6 +47,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -106,6 +107,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -128,6 +130,8 @@ import com.tanglaile.app.data.AppDb
 import com.tanglaile.app.data.AppLock
 import com.tanglaile.app.data.Backup
 import com.tanglaile.app.data.CheckupMeta
+import com.tanglaile.app.data.CheckupRecord
+import com.tanglaile.app.data.CheckupValue
 import com.tanglaile.app.data.AdherenceBand
 import com.tanglaile.app.data.DStatus
 import com.tanglaile.app.data.DayState
@@ -172,6 +176,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -1822,6 +1827,30 @@ private fun CountRow(label: String, value: Int, color: Color, unit: String) {
 // 记录页的一条：某天某一剂漏了或晚了
 private data class RecordEvent(val date: LocalDate, val slot: Int, val st: DStatus, val rec: DoseRecord?)
 
+// 「补记一剂」：虚线框是「补一笔」的次要动作，不抢今天页的主任务
+@Composable
+private fun AddDoseCard(onClick: () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .drawBehind {
+                drawRoundRect(
+                    color = Faint,
+                    style = Stroke(
+                        width = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f))
+                    )
+                )
+            }
+            .padding(vertical = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text("补记一剂", fontSize = 14.sp, color = Mid)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RecordPage(
@@ -1901,66 +1930,79 @@ private fun RecordPage(
             )
         }
 
-        Column(
-            Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(start = 18.dp, end = 18.dp, top = 14.dp)
-        ) {
-            events.forEach { e ->
-                EventCard(e.date, e.slot, planFor(e.date), e.st, e.rec) { edit = e.date to e.slot }
-                Spacer(Modifier.height(10.dp))
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val viewportPx = constraints.maxHeight
+            var eventsPx by remember { mutableIntStateOf(0) }
+            var tipPx by remember { mutableIntStateOf(0) }
+            // 按钮块（虚线按钮 48dp + 下方 18dp）按设计值折算：内容加按钮超过一屏，就把它钉到底部
+            val buttonBlockPx = with(LocalDensity.current) { 66.dp.roundToPx() }
+            val pinned = viewportPx > 0 && eventsPx > 0 && eventsPx + tipPx + buttonBlockPx > viewportPx
+            val beginAdd: () -> Unit = {
+                // 从今天开：常补的是今天几小时前那剂；更早的日子用弹层顶部 ‹ › 往前翻
+                val recs = recMap[today].orEmpty()
+                val slot = (0 until planFor(today).doses).firstOrNull { i ->
+                    recs.none { it.slot == i }
+                } ?: 0
+                edit = today to slot
             }
-            if (events.isEmpty()) {
-                Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(16.dp)
-                ) {
-                    Text(
-                        if (days.none { !recMap[it].isNullOrEmpty() }) "这个月还没有记录。想起来的，点下面补记。"
-                        else "这几天都记上了。有漏掉的，点下面补记。",
-                        fontSize = 13.sp, color = Mid
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-            Box(
+
+            Column(
                 Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable {
-                        // 从今天开：常补的是今天几小时前那剂；更早的日子用弹层顶部 ‹ › 往前翻
-                        val recs = recMap[today].orEmpty()
-                        val slot = (0 until planFor(today).doses).firstOrNull { i ->
-                            recs.none { it.slot == i }
-                        } ?: 0
-                        edit = today to slot
-                    }
-                    .drawBehind {
-                        drawRoundRect(
-                            color = Faint,
-                            style = Stroke(
-                                width = 1.dp.toPx(),
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f))
-                            )
-                        )
-                    }
-                    .padding(vertical = 14.dp),
-                contentAlignment = Alignment.Center
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 18.dp, end = 18.dp, top = 14.dp)
             ) {
-                Text("补记一剂", fontSize = 14.sp, color = Mid)
+                Column(Modifier.onSizeChanged { eventsPx = it.height }) {
+                    events.forEach { e ->
+                        EventCard(e.date, e.slot, planFor(e.date), e.st, e.rec) { edit = e.date to e.slot }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    if (events.isEmpty()) {
+                        Box(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(16.dp)
+                        ) {
+                            Text(
+                                if (days.none { !recMap[it].isNullOrEmpty() }) "这个月还没有记录。想起来的，点下面补记。"
+                                else "这几天都记上了。有漏掉的，点下面补记。",
+                                fontSize = 13.sp, color = Mid
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+                if (!pinned) {
+                    AddDoseCard(beginAdd)
+                    Spacer(Modifier.height(18.dp))
+                }
+                Column(Modifier.onSizeChanged { tipPx = it.height }) {
+                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Sugar.copy(alpha = 0.07f)).padding(14.dp)) {
+                        Column {
+                            Text("漏服之后", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "尽快补服；距下次不到 4 小时就跳过，别吃双倍。偶尔一次不会前功尽弃，反复漏才是耐药的原因。",
+                                fontSize = 13.sp, color = Ink, lineHeight = 21.sp
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(if (pinned) 88.dp else 16.dp))
             }
-            Spacer(Modifier.height(18.dp))
-            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Sugar.copy(alpha = 0.07f)).padding(14.dp)) {
-                Column {
-                    Text("漏服之后", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = SugarDeep)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "尽快补服；距下次不到 4 小时就跳过，别吃双倍。偶尔一次不会前功尽弃，反复漏才是耐药的原因。",
-                        fontSize = 13.sp, color = Ink, lineHeight = 21.sp
-                    )
+
+            if (pinned) {
+                // 钉底：纸色底 + 一根细线，列表从栏后滑过；末尾留白保证最后一张卡能完整露出来
+                Column(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Bg)
+                ) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1F1D1D1A)))
+                    Box(Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 12.dp)) {
+                        AddDoseCard(beginAdd)
+                    }
                 }
             }
-            Spacer(Modifier.height(16.dp))
         }
     }
 
@@ -2408,6 +2450,8 @@ private fun MinePage(
     var lockTick by remember { mutableStateOf(0) }
     var notifyVersion by remember { mutableStateOf(0) }
     val count by remember { dao.observeCount() }.collectAsState(initial = 0)
+    val checkupDao = remember { AppDb.get(context).checkupDao() }
+    val checkupCount by remember { checkupDao.observeRecordCount() }.collectAsState(initial = 0)
     val notifTitle = remember(notifyVersion) { Reminder.title(context) }
     val notifContent = remember(notifyVersion) { Reminder.content(context) }
     val nextText = remember(notifyVersion, plan) { Reminder.nextText(plan) }
@@ -2672,7 +2716,7 @@ private fun MinePage(
                             }
                         }
                         Spacer(Modifier.height(8.dp))
-                        Text("$count 条记录 · 只在本机 · 0 条上传", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
+                        Text("$count 条服药 · $checkupCount 次体检 · 只在本机 · 0 条上传", fontSize = 9.5.sp, color = Color(0x66F2F3EC))
                     }
                 }
 
@@ -2701,11 +2745,37 @@ private fun MinePage(
             onGenerate = { password, hint ->
                 scope.launch {
                     val file = withContext(Dispatchers.IO) {
+                        // 体检数值随备份走；照片文件不进备份，photoPath 也不写
+                        val valuesByRecord = checkupDao.allValues().groupBy { it.recordId }
+                        val checkups = checkupDao.allRecords().map { r ->
+                            Backup.CheckupBackup(
+                                date = r.date,
+                                institution = r.institution,
+                                note = r.note,
+                                createdAt = r.createdAt,
+                                values = valuesByRecord[r.id].orEmpty().map { v ->
+                                    Backup.ValueBackup(
+                                        metricKey = v.metricKey,
+                                        valueNum = v.valueNum,
+                                        valueText = v.valueText,
+                                        unit = v.unit,
+                                        refLow = v.refLow,
+                                        refHigh = v.refHigh,
+                                        refText = v.refText,
+                                        abnormal = v.abnormal,
+                                        pending = v.pending,
+                                    )
+                                }
+                            )
+                        }
                         Backup.encrypt(
                             startDate = Meta.startDate(context).toString(),
                             exportedAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")),
                             records = dao.getAll(),
                             regimens = regimenDao.all(),
+                            checkups = checkups,
+                            nextCheckupDate = CheckupMeta.nextDate(context)?.toString(),
+                            nextCheckupItems = CheckupMeta.nextItems(context),
                             hint = hint,
                             password = password.toCharArray()
                         )
@@ -2736,13 +2806,56 @@ private fun MinePage(
                                 regimenDao.insertAll(payload.regimens)
                             }
                         }
+                        // 体检：备份里有才整体替换；旧备份没有体检字段，本机体检保持不动
+                        if (payload.checkups.isNotEmpty()) {
+                            // 被替换的旧记录引用的照片一起删，不在磁盘上留孤儿文件
+                            checkupDao.allRecords().forEach { r ->
+                                r.photoPath?.let { p -> runCatching { File(p).delete() } }
+                            }
+                            AppDb.get(context).withTransaction {
+                                checkupDao.deleteAllRecords()
+                                payload.checkups.forEach { c ->
+                                    val id = checkupDao.insertRecord(
+                                        CheckupRecord(
+                                            date = c.date,
+                                            institution = c.institution,
+                                            note = c.note,
+                                            photoPath = null, // 照片不进备份
+                                            createdAt = c.createdAt,
+                                        )
+                                    )
+                                    if (c.values.isNotEmpty()) {
+                                        checkupDao.insertValues(c.values.map { v ->
+                                            CheckupValue(
+                                                recordId = id,
+                                                metricKey = v.metricKey,
+                                                valueNum = v.valueNum,
+                                                valueText = v.valueText,
+                                                unit = v.unit,
+                                                refLow = v.refLow,
+                                                refHigh = v.refHigh,
+                                                refText = v.refText,
+                                                abnormal = v.abnormal,
+                                                pending = v.pending,
+                                            )
+                                        })
+                                    }
+                                }
+                            }
+                        }
                     }
                     val sd = runCatching { LocalDate.parse(payload.startDate) }.getOrNull()
                         ?: payload.records.minOfOrNull { it.date }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
                         ?: today
                     Meta.setStartDate(context, sd)
+                    if (payload.nextCheckupDate != null) {
+                        runCatching { LocalDate.parse(payload.nextCheckupDate) }.getOrNull()?.let { nd ->
+                            CheckupMeta.setNext(context, nd, payload.nextCheckupItems)
+                        }
+                    }
                     importRaw = null
-                    toast = "已导入 ${payload.records.size} 条记录"
+                    toast = "已导入 ${payload.records.size} 条记录" +
+                        if (payload.checkups.isNotEmpty()) " · ${payload.checkups.size} 次体检" else ""
                     onImported()
                 }
             }
@@ -3286,7 +3399,11 @@ private fun ImportSheet(
                 Text(
                     "这份备份有 ${payload.records.size} 条记录" +
                         (if (from != null && to != null) "（$from 至 $to）" else "") +
-                        "。导入会覆盖本机现在的记录。",
+                        if (payload.checkups.isNotEmpty())
+                            "，${payload.checkups.size} 次体检。导入会覆盖本机现在的记录和体检。" +
+                                "备份不含照片，导入后的体检记录没有照片。"
+                        else
+                            "。导入会覆盖本机现在的记录。备份里没有体检数据，本机体检保持不动。",
                     fontSize = 13.sp, color = Mid, lineHeight = 20.sp
                 )
                 Spacer(Modifier.height(20.dp))

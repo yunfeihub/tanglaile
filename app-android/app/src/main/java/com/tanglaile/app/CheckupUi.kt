@@ -702,7 +702,7 @@ private fun CheckupHome(
 
             Spacer(Modifier.height(14.dp))
             Text(
-                "报告照片和数值只留在这台手机里；换手机前，去「我的」导出备份。",
+                "照片只留在本机，不进备份；数值和复查日期会随加密备份一起走。",
                 modifier = Modifier.padding(horizontal = 4.dp),
                 fontSize = 10.5.sp, color = Mid, lineHeight = 17.sp
             )
@@ -865,6 +865,14 @@ private fun CheckupDetail(
                         .clip(RoundedCornerShape(12.dp))
                         .clickable { zoom = true },
                     contentScale = ContentScale.Crop
+                )
+            } else {
+                // 手动录入没有照片；从备份恢复的也没有（照片不进备份）
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "没有照片 · 手动录入或从备份恢复",
+                    modifier = Modifier.padding(start = 4.dp),
+                    fontSize = 11.sp, color = Faint
                 )
             }
 
