@@ -325,6 +325,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 用户打开了 app，说明已经注意到提醒：把还在响的铃声停掉
+        Reminder.stopSound()
         // 演示包不设门槛：录屏时直接进主界面
         if (BuildConfig.DEMO) return
         // 用户可能去系统设置里开了通知/精确闹钟，回到前台时刷新门槛状态
@@ -2575,6 +2577,11 @@ private fun MinePage(
         }
     }
 
+    // 铃声：系统铃声选择器在 MIUI 上没有默认处理者（实测 unable to resolve），
+    // 所以改成应用内自绘列表——用 RingtoneManager 枚举系统铃声让用户挑，不依赖任何系统 activity
+    val soundOptions = remember(notifyVersion) { Reminder.ringtoneOptions(context) }
+    var showSoundPicker by remember { mutableStateOf(false) }
+
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Column(Modifier.padding(horizontal = 22.dp).padding(top = 14.dp)) {
@@ -2937,6 +2944,8 @@ private fun MinePage(
         ReminderSheet(
             initialTitle = notifTitle,
             initialContent = notifContent,
+            soundLabel = Reminder.soundLabel(context),
+            onPickSound = { showSoundPicker = true },
             onSave = { t, c ->
                 Reminder.setText(context, t, c)
                 notifyVersion++
@@ -2950,6 +2959,23 @@ private fun MinePage(
                 (context as? Activity)?.moveTaskToBack(true)
             },
             onDismiss = { showReminder = false }
+        )
+    }
+
+    // 铃声选择：应用内列表，点一行当场试听并选中；换铃声 = 换渠道（声音锁死在渠道上）
+    if (showSoundPicker) {
+        SoundPickerSheet(
+            options = soundOptions,
+            current = Reminder.soundUri(context),
+            onPick = { opt ->
+                Reminder.previewSound(context, opt.uri)
+                Reminder.setSound(context, opt.uri)
+                Reminder.ensureChannel(context)
+                notifyVersion++
+                showSoundPicker = false
+                toast = "铃声已换成「${opt.label}」"
+            },
+            onDismiss = { showSoundPicker = false }
         )
     }
 
@@ -3512,13 +3538,17 @@ private fun ImportSheet(
 private fun ReminderSheet(
     initialTitle: String,
     initialContent: String,
+    soundLabel: String,
+    onPickSound: () -> Unit,
     onSave: (String, String) -> Unit,
     onTest: (String, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     var t by remember { mutableStateOf(initialTitle) }
     var c by remember { mutableStateOf(initialContent) }
     var error by remember { mutableStateOf<String?>(null) }
+    var needNotif by remember { mutableStateOf(false) }
     fun check(): String? = when {
         t.isBlank() -> "标题不能空着。"
         c.isBlank() -> "内容不能空着。"
@@ -3549,27 +3579,119 @@ private fun ReminderSheet(
                 Spacer(Modifier.height(8.dp))
                 Text(error!!, fontSize = 12.5.sp, color = Miss)
             }
+            Spacer(Modifier.height(12.dp))
+            // 铃声：点开系统铃声列表挑一个，选完当场生效（重建渠道）
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .clickable { onPickSound() }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("铃声", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Spacer(Modifier.weight(1f))
+                Text("「$soundLabel」", fontSize = 11.sp, color = Mid, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(6.dp))
+                Text("›", fontSize = 13.sp, color = Mid)
+            }
             Spacer(Modifier.height(4.dp))
-            // 试发用弹层里当前的文字，不要求先保存
+            // 试发用弹层里当前的文字，不要求先保存。
+            // 通知没开就别假装发出去——当场说清楚并引导去开，否则退到后台静默失败，用户一头雾水
             Box(
                 Modifier.fillMaxWidth().clickable {
                     error = check()
-                    if (error == null) onTest(t.trim(), c.trim())
+                    if (error != null) return@clickable
+                    if (!Reminder.notificationsGranted(context)) {
+                        needNotif = true
+                    } else {
+                        needNotif = false
+                        onTest(t.trim(), c.trim())
+                    }
                 }.padding(vertical = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text("先发一条测试", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Sugar)
             }
-            Text(
-                "点完会回到桌面，5 秒后响一条。",
-                modifier = Modifier.fillMaxWidth(), fontSize = 11.5.sp, color = Mid,
-                textAlign = TextAlign.Center
-            )
+            if (needNotif) {
+                Text(
+                    "通知现在是关着的，测试发不出去。去系统里打开「允许通知」再试。",
+                    modifier = Modifier.fillMaxWidth(), fontSize = 11.5.sp, color = Miss,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    Modifier.fillMaxWidth().clickable {
+                        startGate(context, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    }.padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("去开通知", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Sugar)
+                }
+            } else {
+                Text(
+                    "点完会回到桌面，5 秒后响一条。",
+                    modifier = Modifier.fillMaxWidth(), fontSize = 11.5.sp, color = Mid,
+                    textAlign = TextAlign.Center
+                )
+            }
             Spacer(Modifier.height(4.dp))
             Spacer(Modifier.height(10.dp))
             InkButton("保存") {
                 error = check()
                 if (error == null) onSave(t.trim(), c.trim())
+            }
+        }
+    }
+}
+
+// 铃声选择：MIUI 上没有系统铃声选择器可用，自己列系统里的通知音，点一行试听并选中
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SoundPickerSheet(
+    options: List<Reminder.SoundOption>,
+    current: Uri,
+    onPick: (Reminder.SoundOption) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Paper,
+        contentColor = Ink,
+        dragHandle = { SheetHandle() }
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text("铃声", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text("点一下试听，选好就是它。", fontSize = 13.sp, color = Mid)
+            Spacer(Modifier.height(8.dp))
+            Column(Modifier.fillMaxWidth().height(420.dp).verticalScroll(rememberScrollState())) {
+                options.forEach { opt ->
+                    val selected = opt.uri == current
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onPick(opt) }
+                            .padding(horizontal = 4.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            opt.label,
+                            modifier = Modifier.weight(1f),
+                            fontSize = 14.sp,
+                            fontWeight = if (selected) FontWeight.Black else FontWeight.Normal,
+                            color = if (selected) Green else Ink,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                        if (selected) Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Black, color = Green)
+                    }
+                    if (opt != options.last()) Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1F1D1D1A)))
+                }
             }
         }
     }

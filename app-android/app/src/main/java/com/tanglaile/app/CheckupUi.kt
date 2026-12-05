@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,7 +22,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,9 +52,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -146,6 +156,46 @@ private fun seriesOf(
         runCatching { LocalDate.parse(r.date) }.getOrNull()?.let { it to v }
     }.sortedBy { it.first }
 
+// 病毒学合图的一个病载点：测不到（<20 / 未检出）画在检测线 20 上，用空心点标出
+private data class ViralPoint(val date: LocalDate, val value: Double, val undetected: Boolean)
+
+private fun toViralPoints(series: List<Pair<LocalDate, CheckupValue>>): List<ViralPoint> =
+    series.mapNotNull { (d, v) ->
+        val text = v.valueText.trim()
+        val undetected = text.contains("未检出") || text.contains("<") || text.contains("＜") ||
+            text.contains("测不到")
+        when {
+            undetected -> ViralPoint(d, 20.0, true)
+            v.valueNum != null -> ViralPoint(d, v.valueNum, false)
+            else -> null
+        }
+    }.sortedBy { it.date }
+
+private fun toCd4Points(series: List<Pair<LocalDate, CheckupValue>>): List<Pair<LocalDate, Double>> =
+    series.mapNotNull { (d, v) -> v.valueNum?.let { d to it } }.sortedBy { it.first }
+
+// 平滑曲线：Catmull-Rom 转三次贝塞尔，曲线穿过每个点；接受任意 x 间距（两指标日期可能不齐）
+private fun smoothPath(pts: List<Offset>): Path {
+    val path = Path()
+    if (pts.isEmpty()) return path
+    path.moveTo(pts[0].x, pts[0].y)
+    if (pts.size == 1) return path
+    for (i in 0 until pts.size - 1) {
+        val p0 = pts[maxOf(i - 1, 0)]
+        val p1 = pts[i]
+        val p2 = pts[i + 1]
+        val p3 = pts[minOf(i + 2, pts.lastIndex)]
+        path.cubicTo(
+            p1.x + (p2.x - p1.x) / 3f,
+            p1.y + (p2.y - p0.y) / 6f,
+            p2.x - (p2.x - p1.x) / 3f,
+            p2.y - (p3.y - p1.y) / 6f,
+            p2.x, p2.y
+        )
+    }
+    return path
+}
+
 private fun md(d: LocalDate): String = "${d.monthValue} 月 ${d.dayOfMonth} 日"
 
 private fun mdShort(d: LocalDate): String = "${d.monthValue}-${"%02d".format(d.dayOfMonth)}"
@@ -162,6 +212,118 @@ private fun directionOf(v: CheckupValue): String? = when {
     v.valueNum != null && v.refLow != null && v.valueNum < v.refLow -> "↓"
     v.valueNum != null && v.refHigh != null && v.valueNum > v.refHigh -> "↑"
     else -> "异常"
+}
+
+// ── 项目变化卡：每组一个代表指标，展示「上次 → 本次」 ──────────────
+// 双轨判定：病载 / CD4 给方向；其余数值项只在本次出参考范围时标红；
+// 定性项按 choices 的轻重顺序比。返回 (标记, 是否为警示)。
+private fun changeMark(metric: Metric, prev: CheckupValue?, latest: CheckupValue): Pair<String?, Boolean> {
+    if (metric.kind == MetricKind.CHOICE) {
+        if (prev == null) return null to false
+        val a = metric.choices.indexOf(prev.valueText.trim())
+        val b = metric.choices.indexOf(latest.valueText.trim())
+        if (a < 0 || b < 0) return null to false
+        if (latest.valueText.contains("未做") || prev.valueText.contains("未做")) return null to false
+        return when {
+            b < a -> "✓" to false
+            b > a -> "↑" to true
+            else -> null to false
+        }
+    }
+    val ln = latest.valueNum
+    val pn = prev?.valueNum
+    when (metric.key) {
+        "viral_load" -> {
+            // 低于检测线（<20 / 未检出 / 数值 ≤20）就是 ✓；回升才标红
+            val below = latest.valueText.contains("未检出") || latest.valueText.contains("<") ||
+                (ln != null && ln <= 20.0)
+            if (below) return "✓" to false
+            if (ln != null && pn != null) return if (ln > pn) "↑" to true else null to false
+            return if (ln != null) "↑" to true else null to false
+        }
+        "cd4" -> {
+            if (ln != null && pn != null) return when {
+                ln > pn -> "✓" to false
+                ln < pn -> "↓" to true
+                else -> null to false
+            }
+            return null to false
+        }
+    }
+    if (!latest.abnormal) return null to false
+    return (directionOf(latest) ?: "↑") to true
+}
+
+private data class GroupChange(
+    val group: MetricGroup,
+    val metric: Metric?,                       // null = 这组完全没有数据
+    val prev: Pair<LocalDate, CheckupValue>?,
+    val latest: Pair<LocalDate, CheckupValue>?,
+    val mark: String?,
+    val warn: Boolean,
+    val extraAbn: Int                          // 本次那份报告里同组的其他异常项
+)
+
+private fun groupChanges(
+    records: List<CheckupRecord>,
+    valuesByRecord: Map<Long, List<CheckupValue>>
+): List<GroupChange> {
+    val preferred = mapOf(
+        MetricGroup.VIRAL to "viral_load",
+        MetricGroup.LIVER to "alt",
+        MetricGroup.KIDNEY to "crea",
+        MetricGroup.CBC to "wbc",
+        MetricGroup.URINE to "urine_protein",
+        MetricGroup.TB to "tb_spot"
+    )
+    return MetricGroup.values().map { g ->
+        val withData = Metrics.all.filter { it.group == g }
+            .map { m -> m to seriesOf(m.key, records, valuesByRecord) }
+            .filter { it.second.isNotEmpty() }
+        val chosen = withData.firstOrNull { it.first.key == preferred[g] } ?: withData.firstOrNull()
+        if (chosen == null) {
+            GroupChange(g, null, null, null, null, false, 0)
+        } else {
+            val (m, series) = chosen
+            val latest = series.last()
+            val prev = series.getOrNull(series.lastIndex - 1)
+            val (mark, warn) = changeMark(m, prev?.second, latest.second)
+            val groupKeys = Metrics.all.filter { it.group == g }.map { it.key }.toSet()
+            val extraAbn = valuesByRecord[latest.second.recordId].orEmpty().count {
+                it.metricKey in groupKeys && it.metricKey != m.key && it.abnormal && it.valueText.isNotBlank()
+            }
+            GroupChange(g, m, prev, latest, mark, warn, extraAbn)
+        }
+    }
+}
+
+// 卡片第二行：指标名 + 两个日期与值，日期用小号灰字
+private fun changeLine(c: GroupChange): AnnotatedString = buildAnnotatedString {
+    val m = c.metric ?: return@buildAnnotatedString
+    val latest = c.latest ?: return@buildAnnotatedString
+    withStyle(SpanStyle(color = Ink, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)) { append(m.label) }
+    append("  ")
+    if (c.prev == null) {
+        withStyle(SpanStyle(color = Faint, fontSize = 10.5.sp)) { append(mdShort(latest.first)) }
+        append(" ")
+        withStyle(SpanStyle(color = if (latest.second.abnormal) Miss else Ink, fontSize = 12.5.sp)) {
+            append(latest.second.valueText)
+        }
+        withStyle(SpanStyle(color = Faint, fontSize = 10.5.sp)) { append("  第一次") }
+    } else {
+        withStyle(SpanStyle(color = Faint, fontSize = 10.5.sp)) { append(mdShort(c.prev.first)) }
+        append(" ")
+        withStyle(SpanStyle(color = Mid, fontSize = 12.5.sp)) { append(c.prev.second.valueText) }
+        withStyle(SpanStyle(color = Faint, fontSize = 11.sp)) { append(" → ") }
+        withStyle(SpanStyle(color = Faint, fontSize = 10.5.sp)) { append(mdShort(latest.first)) }
+        append(" ")
+        withStyle(
+            SpanStyle(
+                color = if (latest.second.abnormal) Miss else Ink,
+                fontSize = 12.5.sp, fontWeight = FontWeight.Bold
+            )
+        ) { append(latest.second.valueText) }
+    }
 }
 
 private fun newCheckupPhoto(context: android.content.Context): File {
@@ -193,6 +355,7 @@ fun CheckupPage(today: LocalDate) {
 
     var detailId by remember { mutableStateOf<Long?>(null) }
     var trendKey by remember { mutableStateOf<String?>(null) }
+    var allRecords by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<Draft?>(null) }
     var editing by remember { mutableStateOf<Int?>(null) }
     var showNext by remember { mutableStateOf(false) }
@@ -336,11 +499,12 @@ fun CheckupPage(today: LocalDate) {
         toast = "复查日已定，到那天早上 9 点提醒。"
     }
 
-    BackHandler(enabled = draft != null || trendKey != null || detailId != null) {
+    BackHandler(enabled = draft != null || trendKey != null || detailId != null || allRecords) {
         when {
             draft != null -> discardDraft()
             trendKey != null -> trendKey = null
-            else -> detailId = null
+            detailId != null -> detailId = null
+            else -> allRecords = false
         }
     }
 
@@ -379,11 +543,30 @@ fun CheckupPage(today: LocalDate) {
                 onRotate = { if (draftEdited) askRotate = true else rotateDraftPhoto() }
             )
 
-            trendMetric != null -> CheckupTrend(
-                metric = trendMetric,
-                series = seriesOf(trendMetric.key, records, valuesByRecord),
-                nextDate = nextDate,
-                onBack = { trendKey = null }
+            trendMetric != null -> {
+                if (trendMetric.group == MetricGroup.VIRAL) {
+                    // 病毒学：病载 + CD4 合成一页，从病载或 CD4 进来都是这页
+                    ViralTrend(
+                        viral = seriesOf("viral_load", records, valuesByRecord),
+                        cd4 = seriesOf("cd4", records, valuesByRecord),
+                        nextDate = nextDate,
+                        onBack = { trendKey = null }
+                    )
+                } else {
+                    CheckupTrend(
+                        metric = trendMetric,
+                        series = seriesOf(trendMetric.key, records, valuesByRecord),
+                        nextDate = nextDate,
+                        onBack = { trendKey = null }
+                    )
+                }
+            }
+
+            allRecords && detailRecord == null -> CheckupAllRecords(
+                records = records,
+                valuesByRecord = valuesByRecord,
+                onBack = { allRecords = false },
+                onDetail = { detailId = it }
             )
 
             detailRecord != null -> CheckupDetail(
@@ -415,6 +598,7 @@ fun CheckupPage(today: LocalDate) {
                 onGallery = { galleryLauncher.launch("image/*") },
                 onManual = { draft = manualDraft(today) },
                 onTrend = { trendKey = it },
+                onAll = { allRecords = true },
                 onSetNext = { showNext = true }
             )
         }
@@ -503,26 +687,14 @@ private fun CheckupHome(
     onGallery: () -> Unit,
     onManual: () -> Unit,
     onTrend: (String) -> Unit,
+    onAll: () -> Unit,
     onSetNext: () -> Unit,
 ) {
     val latest = records.firstOrNull()
     val latestValues = latest?.let { valuesByRecord[it.id].orEmpty() } ?: emptyList()
     val latestDate = latest?.let { runCatching { LocalDate.parse(it.date) }.getOrNull() }
-    val preview = listOf("viral_load", "cd4", "alt").mapNotNull { key ->
-        val v = latestValues.firstOrNull { it.metricKey == key && it.valueText.isNotBlank() } ?: return@mapNotNull null
-        val m = Metrics.byKey(key) ?: return@mapNotNull null
-        "${m.label} ${v.valueText}"
-    }
 
-    val groupInfo = remember(records, valuesByRecord) {
-        MetricGroup.values().map { g ->
-            val keys = Metrics.all.filter { it.group == g }.map { it.key }.toSet()
-            val rec = records.firstOrNull { r ->
-                valuesByRecord[r.id].orEmpty().any { it.metricKey in keys && it.valueText.isNotBlank() }
-            }
-            g to rec?.let { runCatching { LocalDate.parse(it.date) }.getOrNull() }
-        }
-    }
+    val changes = remember(records, valuesByRecord) { groupChanges(records, valuesByRecord) }
 
     Column(Modifier.fillMaxSize()) {
         // 下次复查只在这里显示一次：标题即入口，点整块去改，不再单独占一张卡
@@ -615,15 +787,11 @@ private fun CheckupHome(
                             },
                             fontSize = 11.5.sp, color = if (abn > 0) SugarDeep else Mid
                         )
-                        if (preview.isNotEmpty()) {
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                preview.joinToString(" · "),
-                                fontSize = 12.sp, color = Mid
-                            )
-                        }
                     }
                 }
+
+                Spacer(Modifier.height(12.dp))
+                ChangeCard(changes, onTrend)
             }
 
             Spacer(Modifier.height(12.dp))
@@ -631,36 +799,10 @@ private fun CheckupHome(
             Spacer(Modifier.height(10.dp))
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(28.dp)
             ) {
                 LinkText("从相册选一张") { onGallery() }
                 LinkText("手动录入") { onManual() }
-                LinkText("病载趋势") { onTrend("viral_load") }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Text(
-                        "项目 · 上次", modifier = Modifier.padding(top = 8.dp),
-                        fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
-                    )
-                    groupInfo.forEach { (g, last) ->
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                g.label, modifier = Modifier.weight(1f),
-                                fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink
-                            )
-                            Text(
-                                if (last == null) "还没记录" else "上次 ${mdShort(last)}",
-                                fontSize = 11.5.sp, color = Mid
-                            )
-                        }
-                    }
-                }
             }
 
             if (records.size > 1) {
@@ -671,30 +813,41 @@ private fun CheckupHome(
                             "更早的记录", modifier = Modifier.padding(top = 8.dp),
                             fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
                         )
-                        records.drop(1).forEach { r ->
-                            val vals = valuesByRecord[r.id].orEmpty()
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .clickable { onDetail(r.id) }
-                                    .padding(vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    r.date.replace("-", "-").let { iso ->
-                                        runCatching { mdShort(LocalDate.parse(iso)) }.getOrDefault(iso)
-                                    },
-                                    fontSize = 12.5.sp, color = Mid, modifier = Modifier.width(52.dp)
-                                )
-                                Text(
-                                    r.institution.ifBlank { "体检" },
-                                    fontSize = 13.sp, color = Ink, modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    "${vals.count { it.valueText.isNotBlank() }} 项",
-                                    fontSize = 11.5.sp, color = Mid
-                                )
-                                Text("›", fontSize = 14.sp, color = Faint, modifier = Modifier.padding(start = 8.dp))
-                            }
+                        // 主页只留最近一条更早记录，其余进「全部记录」
+                        val r = records[1]
+                        val vals = valuesByRecord[r.id].orEmpty()
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable { onDetail(r.id) }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                runCatching { mdShort(LocalDate.parse(r.date)) }.getOrDefault(r.date),
+                                fontSize = 12.5.sp, color = Mid, modifier = Modifier.width(52.dp)
+                            )
+                            Text(
+                                r.institution.ifBlank { "体检" },
+                                fontSize = 13.sp, color = Ink, modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${vals.count { it.valueText.isNotBlank() }} 项",
+                                fontSize = 11.5.sp, color = Mid
+                            )
+                            Text("›", fontSize = 14.sp, color = Faint, modifier = Modifier.padding(start = 8.dp))
+                        }
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x141D1D1A)))
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable { onAll() }
+                                .padding(vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "全部 ${records.size} 次", modifier = Modifier.weight(1f),
+                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Ink
+                            )
+                            Text("›", fontSize = 14.sp, color = Faint)
                         }
                     }
                 }
@@ -707,6 +860,126 @@ private fun CheckupHome(
                 fontSize = 10.5.sp, color = Mid, lineHeight = 17.sp
             )
             Spacer(Modifier.height(18.dp))
+        }
+    }
+}
+
+// 项目 · 上次 → 这次：每组一行（上行组名 + 标记，下行日期与值），点行进趋势
+@Composable
+private fun ChangeCard(changes: List<GroupChange>, onTrend: (String) -> Unit) {
+    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Text(
+                "项目 · 上次 → 这次", modifier = Modifier.padding(top = 8.dp),
+                fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
+            )
+            changes.forEachIndexed { idx, c ->
+                if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x0D1D1D1A)))
+                val clickable = c.metric != null
+                Column(
+                    Modifier.fillMaxWidth()
+                        .then(
+                            if (clickable) Modifier.clickable { onTrend(c.metric!!.key) }
+                            else Modifier
+                        )
+                        .padding(vertical = 10.dp)
+                ) {
+                    // 上行：组名（+ 同组其他异常提示），行尾标记与箭头
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            c.group.label,
+                            fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink
+                        )
+                        if (c.extraAbn > 0) {
+                            Spacer(Modifier.width(6.dp))
+                            Box(Modifier.size(5.dp).clip(CircleShape).background(Miss))
+                            Spacer(Modifier.width(4.dp))
+                            Text("另 ${c.extraAbn} 项", fontSize = 10.sp, color = SugarDeep)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (c.mark != null) {
+                            Text(
+                                c.mark,
+                                fontSize = 14.sp, fontWeight = FontWeight.Black,
+                                color = if (c.warn) Miss else Green
+                            )
+                            if (clickable) Spacer(Modifier.width(4.dp))
+                        }
+                        if (clickable) Text("›", fontSize = 14.sp, color = Faint)
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    // 下行：指标名 + 两个日期与值
+                    if (c.metric == null) {
+                        Text("还没记录", fontSize = 11.5.sp, color = Faint)
+                    } else {
+                        Text(changeLine(c), lineHeight = 18.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+// 全部记录：完整时间线目录，点进详情
+@Composable
+private fun CheckupAllRecords(
+    records: List<CheckupRecord>,
+    valuesByRecord: Map<Long, List<CheckupValue>>,
+    onBack: () -> Unit,
+    onDetail: (Long) -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        SubHeader("全部记录", onBack)
+        Column(
+            Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(top = 4.dp)
+        ) {
+            Column(Modifier.padding(horizontal = 4.dp)) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "${records.size} 次体检",
+                    fontSize = 24.sp, fontWeight = FontWeight.Black, color = Ink
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    records.forEach { r ->
+                        val vals = valuesByRecord[r.id].orEmpty()
+                        val abn = vals.count { it.abnormal }
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable { onDetail(r.id) }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                runCatching { mdShort(LocalDate.parse(r.date)) }.getOrDefault(r.date),
+                                fontSize = 13.sp, color = Ink, fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(56.dp)
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(r.institution.ifBlank { "体检" }, fontSize = 13.sp, color = Ink)
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    buildString {
+                                        append("${vals.count { it.valueText.isNotBlank() }} 项")
+                                        if (abn > 0) append(" · $abn 项异常")
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (abn > 0) SugarDeep else Mid
+                                )
+                            }
+                            Text("›", fontSize = 15.sp, color = Faint)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -807,7 +1080,7 @@ private fun CheckupDetail(
                             val dir = directionOf(v)
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .clickable(enabled = metric.kind == MetricKind.NUMBER) { onTrend(metric.key) }
+                                    .clickable { onTrend(metric.key) }
                                     .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -840,9 +1113,7 @@ private fun CheckupDetail(
                                     Spacer(Modifier.width(5.dp))
                                     Text(dir, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Miss)
                                 }
-                                if (metric.kind == MetricKind.NUMBER) {
-                                    Text("›", fontSize = 15.sp, color = Faint, modifier = Modifier.padding(start = 8.dp))
-                                }
+                                Text("›", fontSize = 15.sp, color = Faint, modifier = Modifier.padding(start = 8.dp))
                             }
                         }
                     }
@@ -1003,17 +1274,35 @@ private fun CheckupTrend(
 
             if (metric.kind == MetricKind.NUMBER && points.size >= 2) {
                 TrendChart(points, series.firstNotNullOfOrNull { it.second.refLow }, series.firstNotNullOfOrNull { it.second.refHigh })
-                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp).padding(top = 5.dp)) {
-                    Text(mdShort(points.first().first), fontSize = 10.5.sp, color = Faint)
-                    Spacer(Modifier.weight(1f))
-                    Text(mdShort(points.last().first), fontSize = 10.5.sp, color = Faint)
-                }
             } else if (metric.kind == MetricKind.NUMBER) {
                 Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)) {
                     Text(
                         if (points.isEmpty()) "还没有数值，等下次报告。" else "现在只有一次，连线要等下一次报告。",
                         fontSize = 12.5.sp, color = Mid
                     )
+                }
+            } else {
+                // 定性项（尿蛋白 / T-SPOT / 胸片）：不画折线，列历次文字值
+                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                        Text(
+                            "历次记录", modifier = Modifier.padding(top = 8.dp),
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
+                        )
+                        series.reversed().forEach { (d, v) ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(md(d), fontSize = 12.5.sp, color = Mid, modifier = Modifier.weight(1f))
+                                Text(
+                                    v.valueText,
+                                    fontSize = 13.5.sp, fontWeight = FontWeight.Bold,
+                                    color = if (v.abnormal) Miss else Ink
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1066,34 +1355,37 @@ private fun CheckupTrend(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Text(
-                        "每次的记录", modifier = Modifier.padding(top = 8.dp),
-                        fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
-                    )
-                    if (series.isEmpty()) {
-                        Text("还没有记录。", modifier = Modifier.padding(vertical = 10.dp), fontSize = 12.sp, color = Mid)
-                    }
-                    series.reversed().forEach { (d, v) ->
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(md(d), fontSize = 12.5.sp, color = Mid, modifier = Modifier.weight(1f))
-                            if (v.pending) {
+            // 定性项的历次值已在上面列过，这里只给数值项补「每次的记录」
+            if (metric.kind == MetricKind.NUMBER) {
+                Spacer(Modifier.height(12.dp))
+                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                        Text(
+                            "每次的记录", modifier = Modifier.padding(top = 8.dp),
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
+                        )
+                        if (series.isEmpty()) {
+                            Text("还没有记录。", modifier = Modifier.padding(vertical = 10.dp), fontSize = 12.sp, color = Mid)
+                        }
+                        series.reversed().forEach { (d, v) ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(md(d), fontSize = 12.5.sp, color = Mid, modifier = Modifier.weight(1f))
+                                if (v.pending) {
+                                    Text(
+                                        "待确认",
+                                        modifier = Modifier.padding(end = 8.dp),
+                                        fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Sugar
+                                    )
+                                }
                                 Text(
-                                    "待确认",
-                                    modifier = Modifier.padding(end = 8.dp),
-                                    fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Sugar
+                                    valueWithUnit(v),
+                                    fontSize = 13.5.sp, fontWeight = FontWeight.Bold,
+                                    color = if (v.abnormal) Miss else Ink
                                 )
                             }
-                            Text(
-                                valueWithUnit(v),
-                                fontSize = 13.5.sp, fontWeight = FontWeight.Bold,
-                                color = if (v.abnormal) Miss else Ink
-                            )
                         }
                     }
                 }
@@ -1122,48 +1414,350 @@ private fun TrendChart(
     val maxV = points.maxOf { it.second }
     val span = (maxV - minV).let { if (it < 1e-6) maxOf(1.0, maxV * 0.2) else it }
     val lo = minV - span * 0.15
-    val hi = maxV + span * 0.15
+    // 顶部留出数值标签的空间
+    val hi = maxV + span * 0.42
+    val measurer = rememberTextMeasurer()
+    val labelStyle = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Ink)
 
-    Box(
-        Modifier.fillMaxWidth().height(180.dp).clip(RoundedCornerShape(14.dp)).background(Card)
-            .padding(horizontal = 14.dp, vertical = 12.dp)
+    // 自适应：记录少时铺满宽度；记录多了按每条最小间距把图撑宽、横向滑动，
+    // 不硬挤（同一项指标随访几年下来也会有十几二十次）。
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        Canvas(Modifier.fillMaxSize()) {
-            val left = 4.dp.toPx()
-            val right = size.width - 4.dp.toPx()
-            val top = 6.dp.toPx()
-            val bottom = size.height - 6.dp.toPx()
-            fun y(v: Double): Float = bottom - ((v - lo) / (hi - lo)).toFloat() * (bottom - top)
-            fun x(i: Int): Float =
-                if (points.size == 1) (left + right) / 2
-                else left + (right - left) * i / (points.size - 1)
+        val edge = 8.dp
+        val minSlot = 56.dp
+        val gaps = (points.size - 1).coerceAtLeast(1)
+        val needed = edge * 2 + minSlot * gaps
+        val chartWidth = if (needed > maxWidth) needed else maxWidth
+        // 初始停在最右：打开先看最近一次，早期的往左滑
+        val scrollState = rememberScrollState(initial = Int.MAX_VALUE)
 
-            val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
-            refHigh?.let {
-                if (it in lo..hi) drawLine(
-                    Color(0x555E7A57), Offset(left, y(it)), Offset(right, y(it)),
-                    1.dp.toPx(), pathEffect = dash
-                )
-            }
-            refLow?.let {
-                if (it in lo..hi) drawLine(
-                    Color(0x555E7A57), Offset(left, y(it)), Offset(right, y(it)),
-                    1.dp.toPx(), pathEffect = dash
-                )
-            }
+        // 图 + X 轴一起横向滑动，保持对齐
+        Column(Modifier.fillMaxWidth().horizontalScroll(scrollState)) {
+            Canvas(Modifier.width(chartWidth).height(160.dp)) {
+                val left = edge.toPx()
+                val right = size.width - edge.toPx()
+                val top = 4.dp.toPx()
+                val bottom = size.height - 6.dp.toPx()
+                fun y(v: Double): Float = bottom - ((v - lo) / (hi - lo)).toFloat() * (bottom - top)
+                fun x(i: Int): Float =
+                    if (points.size == 1) (left + right) / 2
+                    else left + (right - left) * i / (points.size - 1)
 
-            val path = Path()
-            points.forEachIndexed { i, p ->
-                if (i == 0) path.moveTo(x(i), y(p.second)) else path.lineTo(x(i), y(p.second))
+                val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
+                refHigh?.let {
+                    if (it in lo..hi) drawLine(
+                        Color(0x555E7A57), Offset(left, y(it)), Offset(right, y(it)),
+                        1.dp.toPx(), pathEffect = dash
+                    )
+                }
+                refLow?.let {
+                    if (it in lo..hi) drawLine(
+                        Color(0x555E7A57), Offset(left, y(it)), Offset(right, y(it)),
+                        1.dp.toPx(), pathEffect = dash
+                    )
+                }
+
+                // 平滑曲线：Catmull-Rom 转三次贝塞尔，曲线穿过每个数据点
+                if (points.size >= 2) {
+                    val path = Path()
+                    path.moveTo(x(0), y(points[0].second))
+                    for (i in 0 until points.size - 1) {
+                        val p0 = points[maxOf(i - 1, 0)].second
+                        val p1 = points[i].second
+                        val p2 = points[i + 1].second
+                        val p3 = points[minOf(i + 2, points.lastIndex)].second
+                        val c1x = x(i) + (x(i + 1) - x(i)) / 3f
+                        val c1y = y(p1) + (y(p2) - y(p0)) / 6f
+                        val c2x = x(i + 1) - (x(i + 1) - x(i)) / 3f
+                        val c2y = y(p2) - (y(p3) - y(p1)) / 6f
+                        path.cubicTo(c1x, c1y, c2x, c2y, x(i + 1), y(p2))
+                    }
+                    drawPath(path, Sugar, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
+                }
+
+                points.forEachIndexed { i, p ->
+                    val cx = x(i)
+                    val cy = y(p.second)
+                    if (i == points.lastIndex) drawCircle(SugarDeep, 5.dp.toPx(), Offset(cx, cy))
+                    else drawCircle(Sugar, 3.5.dp.toPx(), Offset(cx, cy))
+                    // 数值标签压在点上方
+                    val layout = measurer.measure(AnnotatedString(fmtNum(p.second)), labelStyle)
+                    val lx = (cx - layout.size.width / 2f)
+                        .coerceIn(0f, size.width - layout.size.width)
+                    val ly = (cy - layout.size.height - 6.dp.toPx()).coerceAtLeast(0f)
+                    drawText(layout, topLeft = Offset(lx, ly))
+                }
+                drawLine(Color(0x1A1D1D1A), Offset(left, bottom), Offset(right, bottom), 1.dp.toPx())
             }
-            drawPath(path, Sugar, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
-            points.forEachIndexed { i, p ->
-                drawCircle(Sugar, 3.5.dp.toPx(), Offset(x(i), y(p.second)))
-                if (i == points.lastIndex) drawCircle(SugarDeep, 5.dp.toPx(), Offset(x(i), y(p.second)))
+            // 共用 X 轴：首尾日期
+            Row(Modifier.width(chartWidth).padding(horizontal = edge).padding(top = 5.dp)) {
+                Text(mdShort(points.first().first), fontSize = 10.5.sp, color = Faint)
+                Spacer(Modifier.weight(1f))
+                Text(mdShort(points.last().first), fontSize = 10.5.sp, color = Faint)
             }
-            drawLine(Color(0x1A1D1D1A), Offset(left, bottom), Offset(right, bottom), 1.dp.toPx())
         }
     }
+}
+
+// 病毒学趋势：一页看完病载 + CD4。上半病载折线（琥珀），下半 CD4 柱状（深蓝），
+// 共用时间 X 轴、都不画 Y 轴；每点每柱顶标数值，下方三列表兜底。两指标日期可能不齐，
+// X 轴取并集，上下严格对齐，各画各的日子。
+@Composable
+private fun ViralTrend(
+    viral: List<Pair<LocalDate, CheckupValue>>,
+    cd4: List<Pair<LocalDate, CheckupValue>>,
+    nextDate: LocalDate?,
+    onBack: () -> Unit,
+) {
+    val viralPts = toViralPoints(viral)
+    val cd4Pts = toCd4Points(cd4)
+    val hasChart = viralPts.size >= 2 || cd4Pts.size >= 2
+
+    // 表格行：日期并集，最新在上
+    val allDates = (viral.map { it.first } + cd4.map { it.first }).distinct().sortedDescending()
+    val viralByDate = viral.associate { it.first to it.second }
+    val cd4ByDate = cd4.associate { it.first to it.second }
+
+    Column(Modifier.fillMaxSize()) {
+        SubHeader("病毒学 · 趋势", onBack)
+        Column(
+            Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(top = 4.dp)
+        ) {
+            Column(Modifier.padding(horizontal = 4.dp)) {
+                Spacer(Modifier.height(8.dp))
+                Text("病毒学", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Ink)
+                Spacer(Modifier.height(4.dp))
+                Text("病载越低越好，CD4 越高越好 · ${allDates.size} 次记录", fontSize = 12.5.sp, color = Mid)
+            }
+            Spacer(Modifier.height(12.dp))
+
+            if (hasChart) {
+                ViralChart(viralPts, cd4Pts)
+            } else {
+                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)) {
+                    Text(
+                        if (viralPts.isEmpty() && cd4Pts.isEmpty()) "还没有数值，等下次报告。"
+                        else "现在只有一次，连线要等下一次报告。",
+                        fontSize = 12.5.sp, color = Mid
+                    )
+                }
+            }
+
+            // 记录表：时间 / 病载 / CD4
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Text(
+                        "每次的记录", modifier = Modifier.padding(top = 8.dp),
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.5.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth()) {
+                        Text("时间", modifier = Modifier.weight(1.1f), fontSize = 10.5.sp, color = Faint)
+                        Text("病载", modifier = Modifier.weight(1f), fontSize = 10.5.sp, color = Faint, textAlign = TextAlign.End)
+                        Text("CD4", modifier = Modifier.weight(1f), fontSize = 10.5.sp, color = Faint, textAlign = TextAlign.End)
+                    }
+                    Box(Modifier.fillMaxWidth().padding(top = 6.dp).height(1.dp).background(Color(0x0D1D1D1A)))
+                    allDates.forEach { d ->
+                        val v = viralByDate[d]
+                        val c = cd4ByDate[d]
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(md(d), modifier = Modifier.weight(1.1f), fontSize = 12.5.sp, color = Mid)
+                            Text(
+                                v?.valueText ?: "—",
+                                modifier = Modifier.weight(1f),
+                                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                color = when {
+                                    v == null -> Faint
+                                    v.abnormal -> Miss
+                                    else -> Ink
+                                },
+                                textAlign = TextAlign.End
+                            )
+                            Text(
+                                c?.valueText ?: "—",
+                                modifier = Modifier.weight(1f),
+                                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                color = when {
+                                    c == null -> Faint
+                                    c.abnormal -> Miss
+                                    else -> Ink
+                                },
+                                textAlign = TextAlign.End
+                            )
+                        }
+                    }
+                    Text(
+                        "病载 拷贝/mL · CD4 cells/μL",
+                        modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
+                        fontSize = 10.sp, color = Faint
+                    )
+                }
+            }
+
+            if (nextDate != null) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "下次复查 · ${md(nextDate)}",
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    fontSize = 11.5.sp, color = Mid
+                )
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+// 上折线（病载）下柱状（CD4），共用 X 轴，不画 Y 轴
+@Composable
+private fun ViralChart(
+    viral: List<ViralPoint>,
+    cd4: List<Pair<LocalDate, Double>>
+) {
+    val measurer = rememberTextMeasurer()
+    val labelStyle = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+
+    // 按「第几次记录」等距排，不按真实日期间隔：化验间隔本就不均匀，
+    // 挨得近的两次（如 5 天）按真实日期会重叠成一坨。上下两图共用这套索引，仍严格对齐。
+    val allDates = (viral.map { it.date } + cd4.map { it.first }).distinct().sorted()
+    val dateIndex = allDates.withIndex().associate { (i, d) -> d to i }
+    val lastIndex = (allDates.size - 1).coerceAtLeast(1)
+
+    // 病载：以 0 打底到最大值上方留白，保证「降下去」看得见
+    val viralMax = (viral.maxOfOrNull { it.value } ?: 20.0).coerceAtLeast(20.0)
+    val viralHi = viralMax * 1.3
+    // CD4 柱：0 打底到最大值上方留白
+    val cd4Max = (cd4.maxOfOrNull { it.second } ?: 1.0).coerceAtLeast(1.0)
+    val cd4Hi = cd4Max * 1.18
+
+    // 自适应：记录少时铺满宽度；记录多了按每条最小间距把图撑宽、横向滑动，
+    // 不硬挤（化验随访几年下来会有十几二十次，固定宽度会挤成一坨）。
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)
+    ) {
+        val edge = 8.dp
+        val minSlot = 56.dp
+        val gaps = (allDates.size - 1).coerceAtLeast(1)
+        val needed = edge * 2 + minSlot * gaps
+        val chartWidth = if (needed > maxWidth) needed else maxWidth
+        // 初始停在最右：打开先看最近一次化验，早期的往左滑。
+        // Int.MAX_VALUE 会在测量出 maxValue 后被夹到最右端。
+        val scrollState = rememberScrollState(initial = Int.MAX_VALUE)
+
+        Column(Modifier.fillMaxWidth()) {
+            // 图例（不随图横向滚动）
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (viral.isNotEmpty()) {
+                    LegendDot(Sugar); Text(" 病载", fontSize = 10.5.sp, color = Mid)
+                }
+                if (viral.isNotEmpty() && cd4.isNotEmpty()) Spacer(Modifier.width(14.dp))
+                if (cd4.isNotEmpty()) {
+                    Box(Modifier.size(7.dp).clip(RoundedCornerShape(1.5.dp)).background(Navy))
+                    Text(" CD4", fontSize = 10.5.sp, color = Mid)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            // 图 + X 轴一起横向滑动，保持上下对齐
+            Column(Modifier.fillMaxWidth().horizontalScroll(scrollState)) {
+                Canvas(Modifier.width(chartWidth).height(248.dp)) {
+                    val left = edge.toPx()
+                    val right = size.width - edge.toPx()
+                    // 上半（病载折线）与下半（CD4 柱）各占一块，中间留缝
+                    val lineTop = 16.dp.toPx()
+                    val lineBottom = size.height * 0.44f
+                    val barTop = size.height * 0.54f
+                    val barBottom = size.height - 16.dp.toPx()
+
+                    fun xOf(date: LocalDate): Float {
+                        val idx = dateIndex[date] ?: 0
+                        return left + (idx.toFloat() / lastIndex) * (right - left)
+                    }
+                    fun yViral(v: Double): Float =
+                        lineBottom - (v / viralHi).toFloat() * (lineBottom - lineTop)
+
+                    // 病载检测线 20
+                    if (viral.isNotEmpty()) {
+                        val detY = yViral(20.0)
+                        drawLine(
+                            Color(0x55AD5A22), Offset(left, detY), Offset(right, detY),
+                            1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 7f))
+                        )
+                        val t = measurer.measure(AnnotatedString("20"), labelStyle.copy(fontSize = 9.sp, color = Sugar))
+                        drawText(t, topLeft = Offset(left, detY - t.size.height / 2f))
+                    }
+
+                    // 病载曲线
+                    if (viral.size >= 2) {
+                        drawPath(
+                            smoothPath(viral.map { Offset(xOf(it.date), yViral(it.value)) }),
+                            Sugar, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                    }
+                    viral.forEachIndexed { i, p ->
+                        val cx = xOf(p.date)
+                        val cy = yViral(p.value)
+                        if (p.undetected) {
+                            drawCircle(Sugar, 4.dp.toPx(), Offset(cx, cy), style = Stroke(width = 1.6.dp.toPx()))
+                            val t = measurer.measure(AnnotatedString("测不到"), labelStyle.copy(fontSize = 9.sp, color = SugarDeep))
+                            val lx = (cx - t.size.width / 2f).coerceIn(0f, size.width - t.size.width)
+                            drawText(t, topLeft = Offset(lx, (cy + 6.dp.toPx())))
+                        } else {
+                            val last = i == viral.lastIndex
+                            drawCircle(if (last) SugarDeep else Sugar, if (last) 5.dp.toPx() else 3.5.dp.toPx(), Offset(cx, cy))
+                            val t = measurer.measure(AnnotatedString(fmtNum(p.value)), labelStyle.copy(color = Ink))
+                            val lx = (cx - t.size.width / 2f).coerceIn(0f, size.width - t.size.width)
+                            drawText(t, topLeft = Offset(lx, (cy - t.size.height - 5.dp.toPx()).coerceAtLeast(0f)))
+                        }
+                    }
+
+                    // CD4 柱状
+                    if (cd4.isNotEmpty()) {
+                        // 柱宽按等距格子的一半留白，两根挨近的记录也不会贴住
+                        val slot = (right - left) / lastIndex
+                        val barW = minOf(26.dp.toPx(), slot * 0.5f)
+                        cd4.forEach { (d, v) ->
+                            val cx = xOf(d)
+                            val h = (v / cd4Hi).toFloat() * (barBottom - barTop)
+                            val topY = barBottom - h
+                            drawRoundRect(
+                                color = Navy,
+                                topLeft = Offset(cx - barW / 2f, topY),
+                                size = androidx.compose.ui.geometry.Size(barW, h),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx())
+                            )
+                            val t = measurer.measure(AnnotatedString(fmtNum(v)), labelStyle.copy(color = Navy))
+                            val lx = (cx - t.size.width / 2f).coerceIn(0f, size.width - t.size.width)
+                            drawText(t, topLeft = Offset(lx, (topY - t.size.height - 4.dp.toPx()).coerceAtLeast(0f)))
+                        }
+                    }
+
+                    // 下基线
+                    drawLine(Color(0x1A1D1D1A), Offset(left, barBottom), Offset(right, barBottom), 1.dp.toPx())
+                }
+                // 共用 X 轴：首尾日期
+                Row(Modifier.width(chartWidth).padding(horizontal = edge)) {
+                    Text(mdShort(allDates.first()), fontSize = 10.sp, color = Faint)
+                    Spacer(Modifier.weight(1f))
+                    Text(mdShort(allDates.last()), fontSize = 10.sp, color = Faint)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegendDot(color: Color) {
+    Box(Modifier.size(7.dp).clip(CircleShape).background(color))
 }
 
 @Composable
