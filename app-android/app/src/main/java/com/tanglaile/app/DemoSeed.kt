@@ -66,9 +66,10 @@ object DemoSeed {
                 db.doseDao().insertAll(records)
 
                 // 三次化验：病毒载量一路下降、CD4 回升，和真实的随访节奏一致
-                seedCheckup(db, today.minusDays(90), 38.0, 356.0, 41.0, 30.0, 12.5, 78.0, 4.2, 148.0, 210.0)
-                seedCheckup(db, today.minusDays(45), 21.0, 438.0, 33.0, 29.0, 11.8, 74.0, 4.6, 151.0, 225.0)
-                seedCheckup(db, today.minusDays(5), 19.0, 521.0, 28.0, 26.0, 10.9, 71.0, 5.0, 155.0, 238.0)
+                // 病载检测下限 20：低于 20 只写 <20（测不到），不写 19 这种不存在的精确值
+                seedCheckup(db, today.minusDays(90), "38", 356.0, 41.0, 30.0, 12.5, 78.0, 4.2, 148.0, 210.0)
+                seedCheckup(db, today.minusDays(45), "21", 438.0, 33.0, 29.0, 11.8, 74.0, 4.6, 151.0, 225.0)
+                seedCheckup(db, today.minusDays(5), "<20", 521.0, 28.0, 26.0, 10.9, 71.0, 5.0, 155.0, 238.0)
 
                 CheckupMeta.setNext(context, today.plusDays(21), "病载 + CD4")
             }
@@ -78,7 +79,7 @@ object DemoSeed {
     private suspend fun seedCheckup(
         db: AppDb,
         date: LocalDate,
-        viralLoad: Double,
+        viralLoad: String,
         cd4: Double,
         alt: Double,
         ast: Double,
@@ -88,8 +89,24 @@ object DemoSeed {
         hgb: Double,
         plt: Double,
     ) {
+        val values = ArrayList<CheckupValue>()
+        // 病载按文本存：可能是 "38" 这种数值，也可能是 "<20"（测不到）
+        Metrics.byKey("viral_load")?.let { m ->
+            val num = viralLoad.trim().toDoubleOrNull()
+            values += CheckupValue(
+                recordId = 0,
+                metricKey = "viral_load",
+                valueNum = num,
+                valueText = viralLoad.trim(),
+                unit = m.unit,
+                refLow = null,
+                refHigh = 20.0,
+                refText = m.defaultRef,
+                abnormal = abnormalFor(m, num, viralLoad, null, 20.0),
+                pending = false
+            )
+        }
         val nums = linkedMapOf(
-            "viral_load" to Triple(viralLoad, null as Double?, 20.0),
             "cd4" to Triple(cd4, 410.0, 1590.0),
             "alt" to Triple(alt, 7.0, 40.0),
             "ast" to Triple(ast, 13.0, 35.0),
@@ -99,7 +116,6 @@ object DemoSeed {
             "hgb" to Triple(hgb, 130.0, 175.0),
             "plt" to Triple(plt, 125.0, 350.0),
         )
-        val values = ArrayList<CheckupValue>()
         for ((key, t) in nums) {
             val m = Metrics.byKey(key) ?: continue
             val (num, low, high) = t

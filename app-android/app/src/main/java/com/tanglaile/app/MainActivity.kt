@@ -1844,6 +1844,9 @@ private fun AnalysisPage(
             }
         }
 
+        // 体检提醒：固定读最近一次体检，不随翻月变；没有体检记录时整块不出现
+        CheckupReminderCard()
+
         Spacer(Modifier.height(14.dp))
         Text(
             when {

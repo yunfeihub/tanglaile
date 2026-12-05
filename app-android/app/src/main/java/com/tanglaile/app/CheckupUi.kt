@@ -326,6 +326,114 @@ private fun changeLine(c: GroupChange): AnnotatedString = buildAnnotatedString {
     }
 }
 
+// ── 体检提醒：读最近一次体检，把异常落到器官系统上说话 ──────────────
+// 只做规则式提示，不关联 CD4、不做深度分析：五个器官组有异常就点名指标；
+// 病载单独一行（测不到不报，回升才报）；CD4 不出现。
+private data class OrganLine(val group: String, val detail: String)
+
+private data class CheckupBrief(
+    val date: LocalDate,
+    val organLines: List<OrganLine>,
+    val extraCount: Int,
+    val viralLine: String?,
+) {
+    val normal: Boolean get() = organLines.isEmpty() && viralLine == null && extraCount == 0
+}
+
+private fun buildCheckupBrief(
+    records: List<CheckupRecord>,
+    valuesByRecord: Map<Long, List<CheckupValue>>
+): CheckupBrief? {
+    val latest = records.firstOrNull() ?: return null
+    val date = runCatching { LocalDate.parse(latest.date) }.getOrNull() ?: return null
+    val vals = valuesByRecord[latest.id].orEmpty().filter { it.valueText.isNotBlank() }
+
+    val organGroups = listOf(
+        MetricGroup.LIVER, MetricGroup.KIDNEY, MetricGroup.CBC, MetricGroup.URINE, MetricGroup.TB
+    )
+    val allLines = ArrayList<OrganLine>()
+    for (g in organGroups) {
+        val abn = vals.filter { v -> Metrics.byKey(v.metricKey)?.group == g && v.abnormal }
+        if (abn.isEmpty()) continue
+        val parts = abn.mapNotNull { v ->
+            val m = Metrics.byKey(v.metricKey) ?: return@mapNotNull null
+            val dir = when (directionOf(v)) {
+                "↑" -> "偏高"
+                "↓" -> "偏低"
+                else -> "异常"
+            }
+            "${m.label} ${v.valueText} $dir"
+        }
+        if (parts.isNotEmpty()) allLines += OrganLine(g.label, parts.joinToString("、"))
+    }
+    // 最多列三行，其余合并成「另有 N 项」
+    val capped = allLines.take(3)
+    val extra = allLines.size - capped.size
+
+    val viral = vals.firstOrNull { it.metricKey == "viral_load" }
+    val viralLine = if (viral != null && viral.abnormal)
+        "病载 ${viral.valueText}，还没压到检测下限" else null
+
+    return CheckupBrief(date, capped, extra, viralLine)
+}
+
+// 分析页底部的体检提醒卡：固定读最近一次体检，不随翻月变（依从率才按月）。
+// 没有体检记录时整块不出现（早返回，连间距也不留）。
+@Composable
+fun CheckupReminderCard() {
+    val context = LocalContext.current
+    val dao = remember { AppDb.get(context).checkupDao() }
+    val records by remember { dao.observeRecords() }.collectAsState(initial = emptyList())
+    val values by remember { dao.observeValues() }.collectAsState(initial = emptyList())
+    val valuesByRecord = remember(values) { values.groupBy { it.recordId } }
+    val reminder = remember(records, valuesByRecord) { buildCheckupBrief(records, valuesByRecord) }
+        ?: return
+
+    Spacer(Modifier.height(12.dp))
+    Box(
+        Modifier.padding(horizontal = 18.dp).fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp)).background(Card).padding(16.dp)
+    ) {
+        Column {
+            Text(
+                "体检提醒 · ${mdShort(reminder.date)}",
+                fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Mid, letterSpacing = 1.2.sp
+            )
+            Spacer(Modifier.height(10.dp))
+            if (reminder.normal) {
+                Text("✓ 都在参考范围里", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Green)
+            } else {
+                reminder.viralLine?.let { line ->
+                    Text(line, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Miss, lineHeight = 19.sp)
+                    Spacer(Modifier.height(6.dp))
+                }
+                reminder.organLines.forEach { o ->
+                    Text(
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(color = Ink, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)) {
+                                append(o.group)
+                            }
+                            withStyle(SpanStyle(color = Faint, fontSize = 12.5.sp)) { append(" · ") }
+                            withStyle(SpanStyle(color = Ink, fontSize = 12.5.sp)) { append(o.detail) }
+                        },
+                        lineHeight = 19.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                if (reminder.extraCount > 0) {
+                    Text("另有 ${reminder.extraCount} 项超出范围", fontSize = 11.5.sp, color = Faint)
+                    Spacer(Modifier.height(4.dp))
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "这些超出范围，下次复查问问医生。不要自己停药或调药。",
+                    fontSize = 10.5.sp, color = Mid, lineHeight = 15.sp
+                )
+            }
+        }
+    }
+}
+
 private fun newCheckupPhoto(context: android.content.Context): File {
     val dir = File(context.filesDir, "checkup").apply { mkdirs() }
     return File(dir, "lab_${System.currentTimeMillis()}.jpg")
@@ -451,6 +559,13 @@ fun CheckupPage(today: LocalDate) {
         val rows = d.rows.filter { it.text.isNotBlank() }
         if (rows.isEmpty()) {
             toast = "还一项都没填。"
+            return
+        }
+        // 病载检测下限是 20：低于 20 的精确值不存在（报告只会写 <20 / 未检出）。
+        // 手动录入已在编辑框拦一次，这里兜底拦 OCR 识别出的 19 之类直接存。
+        val badViral = rows.firstOrNull { it.metric.key == "viral_load" && (it.num ?: 100.0) < 20.0 }
+        if (badViral != null) {
+            toast = "病载 ${badViral.text} 低于检测下限，请改成 <20 或 未检出。"
             return
         }
         scope.launch {
@@ -2016,6 +2131,14 @@ private fun EditValueSheet(
 ) {
     var text by remember { mutableStateOf(row.text) }
     var choice by remember { mutableStateOf(if (row.metric.kind == MetricKind.CHOICE) row.text else "") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    // 病载检测下限 20：纯数字 1–19 不存在这种精确结果，报告只会写 <20 / 未检出。
+    // 空着、写 <20 / 未检出、或 ≥20 都放行。
+    fun viralTooLow(v: String): Boolean {
+        val n = v.replace(",", "").trim().toDoubleOrNull() ?: return false
+        return n in 0.0..19.999
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2033,9 +2156,17 @@ private fun EditValueSheet(
             Spacer(Modifier.height(14.dp))
 
             if (row.metric.kind == MetricKind.NUMBER) {
-                Field(text, "结果", { text = it }, keyboardType = KeyboardType.Decimal)
+                Field(text, "结果", { text = it; error = null }, keyboardType = KeyboardType.Decimal)
                 Spacer(Modifier.height(6.dp))
-                Text("低于检测下限可以写 <20；留空表示这次没查。", fontSize = 10.5.sp, color = Faint)
+                if (error != null) {
+                    Text(error!!, fontSize = 10.5.sp, color = Miss)
+                } else {
+                    Text(
+                        if (row.metric.key == "viral_load") "检测下限是 20；低于 20 请写 <20 或 未检出。"
+                        else "留空表示这次没查。",
+                        fontSize = 10.5.sp, color = Faint
+                    )
+                }
             } else {
                 row.metric.choices.forEach { c ->
                     val active = choice == c
@@ -2078,9 +2209,15 @@ private fun EditValueSheet(
                         .clip(RoundedCornerShape(10.dp))
                         .background(Ink)
                         .clickable {
-                            onApply(
-                                if (row.metric.kind == MetricKind.NUMBER) text.trim() else choice
-                            )
+                            if (row.metric.kind == MetricKind.NUMBER) {
+                                if (row.metric.key == "viral_load" && viralTooLow(text)) {
+                                    error = "病载不会低于 20，请写 <20 或 未检出。"
+                                    return@clickable
+                                }
+                                onApply(text.trim())
+                            } else {
+                                onApply(choice)
+                            }
                         }
                         .padding(vertical = 13.dp),
                     contentAlignment = Alignment.Center
