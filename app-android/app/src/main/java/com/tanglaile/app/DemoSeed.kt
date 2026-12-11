@@ -28,7 +28,7 @@ object DemoSeed {
 
                 val today = LocalDate.now()
                 val start = today.minusDays(95)
-                val planMinute = (java.time.LocalTime.now().toSecondOfDay() / 60 - 5).coerceAtLeast(0)
+                val planMinute = 22 * 60 // 录宣传片用固定晚饭后时间，避免出现深夜 23:19
 
                 Meta.setStartDate(context, start)
                 Meta.setPlanMinute(context, planMinute)
@@ -36,7 +36,7 @@ object DemoSeed {
                 db.regimenDao().upsert(
                     Regimen(
                         effectiveFrom = start.toString(),
-                        drugName = "替拉依",
+                        drugName = "", // 录宣传片不显示药名；首页抬头只写「3 片」
                         pills = 3,
                         slotTimes = planMinute.toString(),
                         presetKey = "tly",
@@ -65,11 +65,28 @@ object DemoSeed {
                 }
                 db.doseDao().insertAll(records)
 
-                // 三次化验：病毒载量一路下降、CD4 回升，和真实的随访节奏一致
+                // 十次化验跨 95 天：病载一路下降、CD4 回升，供趋势图横向滑动录制
                 // 病载检测下限 20：低于 20 只写 <20（测不到），不写 19 这种不存在的精确值
-                seedCheckup(db, today.minusDays(90), "38", 356.0, 41.0, 30.0, 12.5, 78.0, 4.2, 148.0, 210.0)
-                seedCheckup(db, today.minusDays(45), "21", 438.0, 33.0, 29.0, 11.8, 74.0, 4.6, 151.0, 225.0)
-                seedCheckup(db, today.minusDays(5), "<20", 521.0, 28.0, 26.0, 10.9, 71.0, 5.0, 155.0, 238.0)
+                // 最近一次设成多器官多项异常，用来演示「按器官点名 + 另有 N 项」
+                val checkupAgo = longArrayOf(95, 85, 75, 65, 55, 45, 35, 25, 15, 5)
+                val viralSeq = arrayOf("1200", "700", "380", "160", "70", "21", "40", "<20", "<20", "<20")
+                val cd4Seq = doubleArrayOf(280.0, 300.0, 330.0, 356.0, 392.0, 438.0, 470.0, 500.0, 535.0, 560.0)
+                for (i in checkupAgo.indices) {
+                    val d = today.minusDays(checkupAgo[i])
+                    if (i == checkupAgo.lastIndex) {
+                        seedCheckup(
+                            db, d, viralSeq[i], cd4Seq[i],
+                            alt = 68.0, ast = 52.0, tbil = 22.0, crea = 108.0,
+                            wbc = 3.1, hgb = 120.0, plt = 118.0, urineProtein = "阳性"
+                        )
+                    } else {
+                        seedCheckup(
+                            db, d, viralSeq[i], cd4Seq[i],
+                            alt = 30.0, ast = 26.0, tbil = 12.0, crea = 74.0,
+                            wbc = 5.0, hgb = 150.0, plt = 230.0
+                        )
+                    }
+                }
 
                 CheckupMeta.setNext(context, today.plusDays(21), "病载 + CD4")
             }
@@ -88,6 +105,7 @@ object DemoSeed {
         wbc: Double,
         hgb: Double,
         plt: Double,
+        urineProtein: String = "阴性",
     ) {
         val values = ArrayList<CheckupValue>()
         // 病载按文本存：可能是 "38" 这种数值，也可能是 "<20"（测不到）
@@ -134,14 +152,15 @@ object DemoSeed {
         }
         for (key in listOf("urine_protein", "urine_blood")) {
             val m = Metrics.byKey(key) ?: continue
+            val txt = if (key == "urine_protein") urineProtein else "阴性"
             values += CheckupValue(
                 recordId = 0,
                 metricKey = key,
                 valueNum = null,
-                valueText = "阴性",
+                valueText = txt,
                 unit = m.unit,
                 refText = m.defaultRef,
-                abnormal = abnormalFor(m, null, "阴性", null, null),
+                abnormal = abnormalFor(m, null, txt, null, null),
                 pending = false
             )
         }
